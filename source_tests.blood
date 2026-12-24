@@ -192,11 +192,14 @@ test "CellVal display, JSON encoding, and compare" {
         elapsed_ms: 3u64,
         status_text: "1 rows",
     }
-    let json: str = result.to_json()
-    assert json.contains("\"columns\":[{\"name\":\"v\",\"data_type\":\"text\",\"nullable\":true,\"is_primary_key\":false,\"default_expr\":null}]")
-    assert json.contains("\"rows\":[[null,true,7,1.5,\"hi\",{\"a\":1},\"not json\",\"0xdeadbeef\",null]]")
-    assert json.contains("\"total_rows\":1")
-    assert json.contains("\"elapsed_ms\":3")
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for cell in result.rows[0].cells {
+        CellVal.write_json(cell, mut w)
+    }
+    w.end_array()
+    let json: str = std.json.Writer.finish(move w)
+    assert json == "[null,true,7,1.5,\"hi\",{\"a\":1},\"not json\",\"0xdeadbeef\",null]"
     assert result.row_count() == 1u64
     assert result.col_count() == 1u64
     let empty = QueryResult.empty()

@@ -97,7 +97,7 @@ pub fn ConnectionSpec.sqlite(path: str, read_only: bool) -> ConnectionSpec {
 }
 
 pub fn ConnectionSpec.file(kind: SourceKind, path: str) -> ConnectionSpec {
-    ConnectionSpec { kind: kind, name: path.clone(), target: path.clone() }
+    ConnectionSpec { kind: kind, name: path.clone(), target: path.clone(), read_only: true }
 }
 
 @derive(Eq, Show, std.Json)
@@ -255,45 +255,6 @@ pub fn QueryResult.row_count(r: QueryResult) -> u64 {
 
 pub fn QueryResult.col_count(r: QueryResult) -> u64 {
     r.columns.len()
-}
-
-pub fn QueryResult.to_json(r: QueryResult) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("columns")
-    w.begin_array()
-    for c in r.columns {
-        w.begin_object()
-        w.field_str("name", c.name)
-        w.field_str("data_type", c.data_type)
-        w.field_bool("nullable", c.nullable)
-        w.field_bool("is_primary_key", c.is_primary_key)
-        match c.default_expr {
-            .Some(d) => w.field_str("default_expr", d),
-            .None => w.field_null("default_expr"),
-        }
-        w.end_object()
-    }
-    w.end_array()
-    w.key("rows")
-    w.begin_array()
-    for row in r.rows {
-        w.begin_array()
-        for cell in row.cells {
-            CellVal.write_json(cell, mut w)
-        }
-        w.end_array()
-    }
-    w.end_array()
-    match r.total_rows {
-        .Some(n) => w.field_u64("total_rows", n),
-        .None => w.field_null("total_rows"),
-    }
-    w.field_u64("rows_affected", r.rows_affected)
-    w.field_u64("elapsed_ms", r.elapsed_ms)
-    w.field_str("status_text", r.status_text)
-    w.end_object()
-    std.json.Writer.finish(move w)
 }
 
 @derive(Eq, Show, std.Json)

@@ -10,9 +10,10 @@ pub fn PgSource.from_spec(spec: ConnectionSpec) -> PgSource fails { BloodhoundEr
 }
 
 pub fn PgSource.connect(spec: ConnectionSpec) -> PgSource needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
-    let conn = pg_connect_spec(spec)?
+    let source: PgSource = PgSource.from_spec(spec)?
+    let conn = pg_connect_spec(source.spec)?
     defer pg.Conn.close(move conn)
-    PgSource { spec: spec.clone() }
+    source
 }
 
 pub fn PgSource.list_tables(src: PgSource) -> Vec<TableInfo> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {

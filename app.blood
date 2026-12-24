@@ -1120,8 +1120,11 @@ priv fn draw_toolbar(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
             border: .Some(palette.border)
         })
     }, |mut v| {
-        let title: str = match s.spec.clone() {
-            .Some(spec) => display_connection(spec),
+        let title: str = match s.spec {
+            .Some(spec) => {
+                ui.kit.badge(mut v, "source_kind_badge", spec.kind.label(), .Accent, s.theme_mode.tokens_theme())
+                display_connection(spec)
+            },
             .None => "No active source",
         }
         v.text_box("active_connection", title, .Fill, .Hug, v.style(ui.Style {

@@ -29,7 +29,7 @@ pub fn parse_target(raw: str) -> ConnectionSpec fails { BloodhoundError } {
     let trimmed: str = std.text.trim(raw)
     if trimmed.len() == 0u64 { fail BloodhoundError.Config("Target path or URI is empty") }
     if trimmed == ":memory:" {
-        return ConnectionSpec { kind: .Sqlite, name: ":memory:", target: ":memory:" }
+        return ConnectionSpec.sqlite(":memory:", false)
     }
     let sep: u64 = store_uri_scheme_sep(trimmed)
     if sep < trimmed.len() {
@@ -45,11 +45,11 @@ pub fn parse_target(raw: str) -> ConnectionSpec fails { BloodhoundError } {
     }
     let lower: str = std.text.lower(trimmed)
     if lower.ends_with(".db") || lower.ends_with(".sqlite") || lower.ends_with(".sqlite3") {
-        return ConnectionSpec { kind: .Sqlite, name: trimmed.clone(), target: trimmed.clone(), read_only: false }
+        return ConnectionSpec.sqlite(trimmed, false)
     }
-    if lower.ends_with(".parquet") { return store_file_target(.Parquet, trimmed) }
-    if lower.ends_with(".csv") { return store_file_target(.Csv, trimmed) }
-    if lower.ends_with(".tsv") { return store_file_target(.Tsv, trimmed) }
+    if lower.ends_with(".parquet") { return ConnectionSpec.file(.Parquet, trimmed) }
+    if lower.ends_with(".csv") { return ConnectionSpec.file(.Csv, trimmed) }
+    if lower.ends_with(".tsv") { return ConnectionSpec.file(.Tsv, trimmed) }
     fail BloodhoundError.Config("Unsupported file type; expected .db, .sqlite, .sqlite3, .parquet, .csv, .tsv, or postgres:// URI")
 }
 
@@ -261,7 +261,7 @@ priv fn store_parse_sqlite_target(trimmed: str, rest_start: u64) -> ConnectionSp
     if qmark < rest.len() { query.push(rest[(qmark + 1u64)..rest.len()]) }
     if path.len() == 0u64 { fail BloodhoundError.Config("SQLite target path is empty") }
     let read_only: bool = store_sqlite_query_read_only(query)
-    ConnectionSpec { kind: .Sqlite, name: path.clone(), target: path.clone(), read_only: read_only }
+    ConnectionSpec.sqlite(path, read_only)
 }
 
 priv fn store_sqlite_query_read_only(query: str) -> bool {
@@ -287,10 +287,6 @@ priv fn store_sqlite_query_read_only(query: str) -> bool {
         pos = amp + 1u64
     }
     out
-}
-
-priv fn store_file_target(kind: SourceKind, path: str) -> ConnectionSpec {
-    ConnectionSpec { kind: kind, name: path.clone(), target: path.clone(), read_only: true }
 }
 
 priv fn store_default_profile_name(cfg: pg.Config) -> str {
