@@ -58,6 +58,7 @@ ln -sfn /Applications/Bloodhound.app/Contents/MacOS/Bloodhound ~/.local/bin/bloo
 Bloodhound needs macOS 15 or later, Apple silicon, the Xcode Command Line Tools, Python 3, and Blood `0.0.22`. Install Blood from [anomalyco/blood](https://github.com/anomalyco/blood) and make sure `blood` is on your `PATH`.
 
 ```sh
+blood pkg fetch
 blood check
 blood test
 blood lint model.blood sqlite_source.blood pg_source.blood file_source.blood export.blood store.blood theme.blood grid.blood app.blood main.blood

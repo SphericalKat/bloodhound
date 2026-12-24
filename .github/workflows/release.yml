@@ -39,6 +39,9 @@ jobs:
           sh "$WORK/install.sh" --version "$VERSION" --archive "$WORK/$ASSET" --checksums "$WORK/SHA256SUMS.txt"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      - name: Fetch packages
+        run: blood pkg fetch
+
       - name: Resolve version
         id: version
         env:
