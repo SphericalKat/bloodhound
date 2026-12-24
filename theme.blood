@@ -1,0 +1,182 @@
+namespace bloodhound
+
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    Dark,
+    Light,
+}
+
+pub fn ThemeMode.toggle(m: ThemeMode) -> ThemeMode {
+    match m {
+        .Dark => .Light,
+        .Light => .Dark,
+    }
+}
+
+pub fn ThemeMode.tokens_theme(m: ThemeMode) -> ui.tokens.Theme {
+    match m {
+        .Dark => ui.tokens.Theme.Dark,
+        .Light => ui.tokens.Theme.Light,
+    }
+}
+
+pub fn ThemeMode.label(m: ThemeMode) -> str {
+    match m {
+        .Dark => "Dark",
+        .Light => "Light",
+    }
+}
+
+@derive(Copy, Eq)
+pub struct TypePillColors {
+    pub bg: ui.Color,
+    pub fg: ui.Color,
+}
+
+pub struct Palette {
+    pub mode: ThemeMode,
+    pub bg: ui.Color,
+    pub panel_bg: ui.Color,
+    pub toolbar_bg: ui.Color,
+    pub editor_bg: ui.Color,
+    pub header_bg: ui.Color,
+    pub row_bg: ui.Color,
+    pub row_alt_bg: ui.Color,
+    pub row_hover_bg: ui.Color,
+    pub row_selected_bg: ui.Color,
+    pub inspector_bg: ui.Color,
+    pub border: ui.Color,
+    pub border_strong: ui.Color,
+    pub text: ui.Color,
+    pub text_muted: ui.Color,
+    pub text_subtle: ui.Color,
+    pub accent: ui.Color,
+    pub accent_soft: ui.Color,
+    pub danger: ui.Color,
+    pub ok: ui.Color,
+    pub warn: ui.Color,
+}
+
+pub const ROW_HEIGHT_PT: f32 = 30.0
+pub const HEADER_HEIGHT_PT: f32 = 32.0
+pub const SIDEBAR_WIDTH_PT: f32 = 240.0
+pub const INSPECTOR_WIDTH_PT: f32 = 320.0
+
+pub fn Palette.for_mode(mode: ThemeMode) -> Palette {
+    match mode {
+        .Dark => Palette.dark(),
+        .Light => Palette.light(),
+    }
+}
+
+pub fn Palette.dark() -> Palette {
+    Palette {
+        mode: .Dark,
+        bg: ui.Color.from_rgb(0x0d1117u32, 1.0),
+        panel_bg: ui.Color.from_rgb(0x161b22u32, 1.0),
+        toolbar_bg: ui.Color.from_rgb(0x1c2128u32, 1.0),
+        editor_bg: ui.Color.from_rgb(0x010409u32, 1.0),
+        header_bg: ui.Color.from_rgb(0x21262du32, 1.0),
+        row_bg: ui.Color.from_rgb(0x0d1117u32, 1.0),
+        row_alt_bg: ui.Color.from_rgb(0x11161du32, 1.0),
+        row_hover_bg: ui.Color.from_rgb(0x1c2430u32, 1.0),
+        row_selected_bg: ui.Color.from_rgb(0x1f3a5fu32, 1.0),
+        inspector_bg: ui.Color.from_rgb(0x161b22u32, 1.0),
+        border: ui.Color.from_rgb(0x30363du32, 1.0),
+        border_strong: ui.Color.from_rgb(0x484f58u32, 1.0),
+        text: ui.Color.from_rgb(0xe6edf3u32, 1.0),
+        text_muted: ui.Color.from_rgb(0x8b949eu32, 1.0),
+        text_subtle: ui.Color.from_rgb(0x6e7681u32, 1.0),
+        accent: ui.Color.from_rgb(0x58a6ffu32, 1.0),
+        accent_soft: ui.Color.from_rgb(0x3b82f6u32, 0.18),
+        danger: ui.Color.from_rgb(0xf85149u32, 1.0),
+        ok: ui.Color.from_rgb(0x3fb950u32, 1.0),
+        warn: ui.Color.from_rgb(0xd29922u32, 1.0),
+    }
+}
+
+pub fn Palette.light() -> Palette {
+    Palette {
+        mode: .Light,
+        bg: ui.Color.from_rgb(0xffffffu32, 1.0),
+        panel_bg: ui.Color.from_rgb(0xf6f8fau32, 1.0),
+        toolbar_bg: ui.Color.from_rgb(0xf6f8fau32, 1.0),
+        editor_bg: ui.Color.from_rgb(0xffffffu32, 1.0),
+        header_bg: ui.Color.from_rgb(0xeaeef2u32, 1.0),
+        row_bg: ui.Color.from_rgb(0xffffffu32, 1.0),
+        row_alt_bg: ui.Color.from_rgb(0xf6f8fau32, 1.0),
+        row_hover_bg: ui.Color.from_rgb(0xeaeef2u32, 1.0),
+        row_selected_bg: ui.Color.from_rgb(0xddf4ffu32, 1.0),
+        inspector_bg: ui.Color.from_rgb(0xf6f8fau32, 1.0),
+        border: ui.Color.from_rgb(0xd0d7deu32, 1.0),
+        border_strong: ui.Color.from_rgb(0xafb8c1u32, 1.0),
+        text: ui.Color.from_rgb(0x1f2328u32, 1.0),
+        text_muted: ui.Color.from_rgb(0x59636eu32, 1.0),
+        text_subtle: ui.Color.from_rgb(0x6e7781u32, 1.0),
+        accent: ui.Color.from_rgb(0x0969dau32, 1.0),
+        accent_soft: ui.Color.from_rgb(0x0969dau32, 0.12),
+        danger: ui.Color.from_rgb(0xcf222eu32, 1.0),
+        ok: ui.Color.from_rgb(0x1a7f37u32, 1.0),
+        warn: ui.Color.from_rgb(0x9a6700u32, 1.0),
+    }
+}
+
+pub fn Palette.cell_pill(p: Palette, cell: CellVal) -> TypePillColors {
+    match cell {
+        .Null => pill_colors(p.mode, 0x21262du32, 0x8b949eu32, 0xeaeef2u32, 0x59636eu32),
+        .Bool(_) => pill_colors(p.mode, 0x2a1f3du32, 0xbc8cffu32, 0xefe4ffu32, 0x6e40c9u32),
+        .Int(_) | .Float(_) => pill_colors(p.mode, 0x12293au32, 0x79c0ffu32, 0xddf4ffu32, 0x0550aeu32),
+        .Text(_) => pill_colors(p.mode, 0x1c2128u32, 0xe6edf3u32, 0xf0f3f6u32, 0x1f2328u32),
+        .Json(_) => pill_colors(p.mode, 0x11302au32, 0x56d4b0u32, 0xdafbe1u32, 0x116329u32),
+        .Blob(_) => pill_colors(p.mode, 0x3a2a12u32, 0xf0b35cu32, 0xfff1c9u32, 0x7d4e00u32),
+    }
+}
+
+pub fn Palette.syntax_color(p: Palette, tone: syntax.Tone) -> ui.Color {
+    match tone {
+        .Plain => p.text,
+        .Space => p.text_subtle,
+        .Keyword => mode_color(p.mode, 0xff7b72u32, 0xcf222eu32),
+        .StringLit => mode_color(p.mode, 0xa5d6ffu32, 0x0a3069u32),
+        .Comment => p.text_muted,
+        .Number => mode_color(p.mode, 0x79c0ffu32, 0x0550aeu32),
+        .Type => mode_color(p.mode, 0xffa657u32, 0x953800u32),
+        .Function => mode_color(p.mode, 0xd2a8ffu32, 0x8250dfu32),
+        .Property => mode_color(p.mode, 0x79c0ffu32, 0x0550aeu32),
+        .Parameter => mode_color(p.mode, 0xffa657u32, 0x953800u32),
+        .Variable => p.text,
+        .Constant => mode_color(p.mode, 0x79c0ffu32, 0x0550aeu32),
+        .Operator => mode_color(p.mode, 0xff7b72u32, 0xcf222eu32),
+        .Punctuation => mode_color(p.mode, 0xc9d1d9u32, 0x1f2328u32),
+        .Addition => p.ok,
+        .Deletion => p.danger,
+        .Info => p.accent,
+    }
+}
+
+pub fn tabular_font(size_pt: f32) -> ui.Font {
+    ui.Font.sized(size_pt, ui.FACE_TABULAR_MONO)
+}
+
+pub fn mono_font(size_pt: f32) -> ui.Font {
+    ui.Font.sized(size_pt, ui.FACE_MONO)
+}
+
+pub fn ui_font(size_pt: f32, face: u8) -> ui.Font {
+    ui.Font.sized(size_pt, face)
+}
+
+priv fn pill_colors(mode: ThemeMode, dark_bg: u32, dark_fg: u32, light_bg: u32, light_fg: u32) -> TypePillColors {
+    match mode {
+        .Dark => TypePillColors { bg: ui.Color.from_rgb(dark_bg, 1.0), fg: ui.Color.from_rgb(dark_fg, 1.0) },
+        .Light => TypePillColors { bg: ui.Color.from_rgb(light_bg, 1.0), fg: ui.Color.from_rgb(light_fg, 1.0) },
+    }
+}
+
+priv fn mode_color(mode: ThemeMode, dark_rgb: u32, light_rgb: u32) -> ui.Color {
+    let rgb: u32 = match mode {
+        .Dark => dark_rgb,
+        .Light => light_rgb,
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}
