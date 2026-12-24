@@ -119,6 +119,9 @@ test "redact_uri hides passwords and preserves safe URIs" {
 
     assert redact_uri("postgres://bob@localhost/mydb") == "postgres://bob@localhost/mydb"
     assert redact_uri("postgres://db.local:5432/app") == "postgres://db.local:5432/app"
+    assert redact_uri("postgres://[::1]:5432/app") == "postgres://[::1]:5432/app"
+    assert redact_uri("postgres://alice:s3cr3t") == "postgres://alice:<REDACTED>"
+    assert redact_uri("postgres://alice:sec?ret@db.local/app") == "postgres://alice:<REDACTED>@db.local/app"
     assert redact_uri("/var/data/app.db") == "/var/data/app.db"
     assert redact_uri("relative/users.csv") == "relative/users.csv"
     assert redact_uri(":memory:") == ":memory:"

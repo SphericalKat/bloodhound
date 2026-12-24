@@ -31,7 +31,7 @@ pub fn parse_target(raw: str) -> ConnectionSpec fails { BloodhoundError } {
     if trimmed == ":memory:" {
         return ConnectionSpec.sqlite(":memory:", false)
     }
-    let sep: u64 = store_uri_scheme_sep(trimmed)
+    let sep: u64 = uri_scheme_sep(trimmed)
     if sep < trimmed.len() {
         let scheme: str = ""
         scheme.push(trimmed[0u64..sep])
@@ -56,18 +56,27 @@ pub fn parse_target(raw: str) -> ConnectionSpec fails { BloodhoundError } {
 pub fn redact_uri(uri: str) -> str {
     let n: u64 = uri.len()
     if n == 0u64 { return "" }
-    let sep: u64 = store_uri_scheme_sep(uri)
+    let sep: u64 = uri_scheme_sep(uri)
     if sep >= n { return uri.clone() }
     let auth_start: u64 = sep + 3u64
-    let auth_end: u64 = store_authority_end(uri, auth_start)
-    let last_at: u64 = store_last_at_before(uri, auth_start, auth_end)
-    if last_at >= n { return uri.clone() }
-    let colon: u64 = std.text.find_from(uri, ":", auth_start) ?? n
-    if colon >= last_at { return uri.clone() }
+    let auth_end: u64 = uri_authority_end(uri, auth_start)
+    let last_at: u64 = uri_last_at(uri, auth_start, auth_end)
+    if last_at < n {
+        let colon: u64 = std.text.find_from(uri, ":", auth_start) ?? n
+        if colon >= last_at { return uri.clone() }
+        let out: str = ""
+        out.push(uri[0u64..(colon + 1u64)])
+        out.push("<REDACTED>")
+        out.push(uri[last_at..n])
+        return out
+    }
+    let colon: u64 = uri_malformed_pw_colon(uri, auth_start, auth_end)
+    if colon >= n { return uri.clone() }
+    let at: u64 = uri_last_at(uri, colon + 1u64, n)
     let out: str = ""
     out.push(uri[0u64..(colon + 1u64)])
     out.push("<REDACTED>")
-    out.push(uri[last_at..n])
+    if at < n { out.push(uri[at..n]) }
     out
 }
 
@@ -236,7 +245,7 @@ priv fn store_parse_postgres_target(trimmed: str) -> ConnectionSpec fails { Bloo
     let cfg: pg.Config = try {
         pg.Config.from_url(trimmed)?
     } catch {
-        e => fail BloodhoundError.Config(store_redact_pg_error(e, trimmed))
+        e => fail BloodhoundError.Config(redact_pg_error_msg(e, trimmed, ""))
     }
     ConnectionSpec {
         kind: .Postgres,
@@ -295,8 +304,8 @@ priv fn store_default_profile_name(cfg: pg.Config) -> str {
     "PostgreSQL"
 }
 
-priv fn store_redact_pg_error(e: pg.Error, raw_url: str) -> str {
-    let out: str = match e {
+priv fn pg_error_message(e: pg.Error) -> str {
+    match e {
         .Config(m) => m.clone(),
         .Io(m) => m.clone(),
         .Protocol(m) => m.clone(),
@@ -307,8 +316,14 @@ priv fn store_redact_pg_error(e: pg.Error, raw_url: str) -> str {
         .Server(se) => se.message.clone(),
         .Closed => "Connection closed",
     }
-    let secrets: Vec<str> = store_uri_password_secrets(raw_url)
-    for secret in secrets {
+}
+
+priv fn redact_pg_error_msg(e: pg.Error, raw_url: str, password: str) -> str {
+    let out: str = pg_error_message(e)
+    if password.len() > 0u64 {
+        out = out.replace(password, "<REDACTED>")
+    }
+    for secret in uri_password_secrets(raw_url) {
         if secret.len() > 0u64 {
             out = out.replace(secret, "<REDACTED>")
         }
@@ -316,20 +331,37 @@ priv fn store_redact_pg_error(e: pg.Error, raw_url: str) -> str {
     if out.len() == 0u64 { "Invalid PostgreSQL connection URI" } else { out }
 }
 
-priv fn store_uri_password_secrets(uri: str) -> Vec<str> {
+priv fn uri_password_secrets(uri: str) -> Vec<str> {
     let out: Vec<str> = []
     let n: u64 = uri.len()
-    let sep: u64 = store_uri_scheme_sep(uri)
+    let sep: u64 = uri_scheme_sep(uri)
     if sep >= n { return out }
     let auth_start: u64 = sep + 3u64
-    let auth_end: u64 = store_authority_end(uri, auth_start)
-    let last_at: u64 = store_last_at_before(uri, auth_start, auth_end)
-    if last_at >= n { return out }
-    let colon: u64 = std.text.find_from(uri, ":", auth_start) ?? n
-    if colon >= last_at { return out }
-    if colon + 1u64 >= last_at { return out }
+    let auth_end: u64 = uri_authority_end(uri, auth_start)
+    let last_at: u64 = uri_last_at(uri, auth_start, auth_end)
+    if last_at < n {
+        let colon: u64 = std.text.find_from(uri, ":", auth_start) ?? n
+        if colon < last_at {
+            push_secret_variants(uri, colon + 1u64, last_at, mut out)
+        }
+        return out
+    }
+    let colon: u64 = uri_malformed_pw_colon(uri, auth_start, auth_end)
+    if colon >= n { return out }
+    push_secret_variants(uri, colon + 1u64, auth_end, mut out)
+    let at: u64 = uri_last_at(uri, colon + 1u64, n)
+    let ext_end: u64 = if at < n { at } else { n }
+    if ext_end > auth_end {
+        push_secret_variants(uri, colon + 1u64, ext_end, mut out)
+    }
+    out
+}
+
+priv fn push_secret_variants(raw: str, start: u64, end: u64, mut out: Vec<str>) {
+    if end <= start { return }
     let raw_pw: str = ""
-    raw_pw.push(uri[(colon + 1u64)..last_at])
+    raw_pw.push(raw[start..end])
+    if raw_pw.len() == 0u64 { return }
     out.push(raw_pw.clone())
     let decoded: str = ""
     let decoded_ok: bool = try {
@@ -339,7 +371,6 @@ priv fn store_uri_password_secrets(uri: str) -> Vec<str> {
         std.Malformed { .. } => false
     }
     if decoded_ok && decoded.len() > 0u64 && decoded != raw_pw { out.push(decoded) }
-    out
 }
 
 priv fn store_scrub_password(text: str, password: str) -> str {
@@ -347,12 +378,12 @@ priv fn store_scrub_password(text: str, password: str) -> str {
     text.replace(password, "<REDACTED>")
 }
 
-priv fn store_uri_scheme_sep(uri: str) -> u64 {
+priv fn uri_scheme_sep(uri: str) -> u64 {
     let n: u64 = uri.len()
     std.text.find_from(uri, "://", 0u64) ?? n
 }
 
-priv fn store_authority_end(uri: str, auth_start: u64) -> u64 {
+priv fn uri_authority_end(uri: str, auth_start: u64) -> u64 {
     let n: u64 = uri.len()
     let slash: u64 = std.text.find_from(uri, "/", auth_start) ?? n
     let query: u64 = std.text.find_from(uri, "?", auth_start) ?? n
@@ -360,7 +391,7 @@ priv fn store_authority_end(uri: str, auth_start: u64) -> u64 {
     std.num.min<u64>(std.num.min<u64>(slash, query), frag)
 }
 
-priv fn store_last_at_before(uri: str, start: u64, end: u64) -> u64 {
+priv fn uri_last_at(uri: str, start: u64, end: u64) -> u64 {
     let n: u64 = uri.len()
     let last: u64 = n
     let pos: u64 = start
@@ -371,4 +402,29 @@ priv fn store_last_at_before(uri: str, start: u64, end: u64) -> u64 {
         pos = hit + 1u64
     }
     last
+}
+
+priv fn uri_malformed_pw_colon(uri: str, auth_start: u64, auth_end: u64) -> u64 {
+    let n: u64 = uri.len()
+    if auth_start < auth_end && uri.byte(auth_start) == '[' { return n }
+    let scan: u64 = auth_start
+    while scan < auth_end {
+        let hit: u64 = std.text.find_from(uri, ":", scan) ?? n
+        if hit >= auth_end { break }
+        if !ascii_all_digits(uri, hit + 1u64, auth_end) { return hit }
+        scan = hit + 1u64
+    }
+    n
+}
+
+priv fn ascii_all_digits(s: str, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let bs: [u8] = s
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bs[i]
+        if b < 48u8 || b > 57u8 { return false }
+        i += 1u64
+    }
+    true
 }

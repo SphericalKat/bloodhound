@@ -77,7 +77,7 @@ impl std.Show for ConnectionSpec {
         s.push(", name: \"")
         s.push(x.name)
         s.push("\", target: \"")
-        s.push(redact_target(x.target))
+        s.push(redact_uri(x.target))
         s.push("\", host: \"")
         s.push(x.host)
         s.push("\", port: ")
@@ -302,71 +302,6 @@ pub fn BloodhoundError.message(e: BloodhoundError) -> str {
         .NotFound(m) => if m.len() == 0u64 { "Not found." } else { "Not found: ${m}" },
         .Unsupported(m) => if m.len() == 0u64 { "This action is not supported." } else { "Not supported: ${m}" },
     }
-}
-
-priv fn redact_target(raw: str) -> str {
-    let n: u64 = raw.len()
-    if n == 0u64 { return "" }
-    let scheme_pos: u64 = std.text.find_from(raw, "://", 0u64) ?? n
-    let auth_start: u64 = if scheme_pos < n { scheme_pos + 3u64 } else { 0u64 }
-    let slash: u64 = std.text.find_from(raw, "/", auth_start) ?? n
-    let query: u64 = std.text.find_from(raw, "?", auth_start) ?? n
-    let frag: u64 = std.text.find_from(raw, "#", auth_start) ?? n
-    let auth_end: u64 = std.num.min<u64>(std.num.min<u64>(slash, query), frag)
-    let last_at_in_auth: u64 = n
-    let pos: u64 = auth_start
-    while pos < auth_end {
-        let hit: u64 = std.text.find_from(raw, "@", pos) ?? n
-        if hit >= auth_end { break }
-        last_at_in_auth = hit
-        pos = hit + 1u64
-    }
-    if last_at_in_auth < n {
-        let colon: u64 = std.text.find_from(raw, ":", auth_start) ?? n
-        if colon >= last_at_in_auth { return raw.clone() }
-        let out: str = ""
-        out.push(raw[0u64..(colon + 1u64)])
-        out.push("<REDACTED>")
-        out.push(raw[last_at_in_auth..n])
-        return out
-    }
-    let colon: u64 = n
-    let scan: u64 = auth_start
-    while scan < auth_end {
-        let hit: u64 = std.text.find_from(raw, ":", scan) ?? n
-        if hit >= auth_end { break }
-        if !ascii_all_digits(raw, hit + 1u64, auth_end) {
-            colon = hit
-            break
-        }
-        scan = hit + 1u64
-    }
-    if colon >= n { return raw.clone() }
-    let at: u64 = n
-    let p: u64 = colon + 1u64
-    while p < n {
-        let hit: u64 = std.text.find_from(raw, "@", p) ?? n
-        if hit >= n { break }
-        at = hit
-        p = hit + 1u64
-    }
-    let out: str = ""
-    out.push(raw[0u64..(colon + 1u64)])
-    out.push("<REDACTED>")
-    if at < n { out.push(raw[at..n]) }
-    out
-}
-
-priv fn ascii_all_digits(s: str, start: u64, end: u64) -> bool {
-    if start >= end { return false }
-    let bs: [u8] = s
-    let i: u64 = start
-    while i < end {
-        let b: u8 = bs[i]
-        if b < 48u8 || b > 57u8 { return false }
-        i += 1u64
-    }
-    true
 }
 
 priv fn cell_rank(c: CellVal) -> u64 {

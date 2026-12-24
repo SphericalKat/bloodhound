@@ -19,7 +19,7 @@ pub fn FileSource.open(path: str, format: FileFormat) -> FileSource needs { std.
     let bytes: Vec<u8> = try {
         std.sys.Fs.read(path)?
     } catch {
-        e => fail BloodhoundError.Io("Could not read '${path}': ${e}")
+        std.sys.IoError { .. } => fail BloodhoundError.Io("Cannot read file '${path}'")
     }
     FileSource.from_bytes(path, bytes.view_of(), format)?
 }

@@ -336,6 +336,11 @@ priv fn draw_header<Msg: std.Clone>(
             font: ui.Font.aligned(11.5, ui.FACE_TABULAR_MONO, ui.TextAlign.Right),
             pad: ui.Insets.xy(10.0, 0.0)
         })
+        let header_cell_st = v.style(ui.Style {
+            hover_bg: .Some(palette.row_hover_bg),
+            clip_children: true,
+            pad: ui.Insets.xy(8.0, 0.0)
+        })
         v.text_box("gutter_head", "#", .Fixed { pt: GUTTER_WIDTH_PT }, .Hug, gutter_st)
         for c in 0..result.columns.len() {
             let .Some(col) = result.columns.get_view(c) else { break }
@@ -349,24 +354,18 @@ priv fn draw_header<Msg: std.Clone>(
                 ""
             }
             let title: str = "${col_name}${arrow}"
-            let type_raw: str = if col.data_type.len() == 0u64 {
-                ""
+            let type_label: str = if col.data_type.len() == 0u64 {
+                "ANY"
             } else {
-                std.text.upper(col.data_type.clone())
+                std.text.upper(col.data_type)
             }
-            let type_label: str = type_raw
-            if type_label.len() == 0u64 { type_label.push("ANY") }
             if col.is_primary_key { type_label.push(" · PK") }
             v.row_ix(c, ui.Box {
                 w: .Fill,
                 h: .Fixed { pt: HEADER_HEIGHT_PT },
                 align: .Center,
                 gap: 6.0,
-                style: v.style(ui.Style {
-                    hover_bg: .Some(palette.row_hover_bg),
-                    clip_children: true,
-                    pad: ui.Insets.xy(8.0, 0.0)
-                })
+                style: header_cell_st
             }, |mut v| {
                 v.on_click(map_event(GridEvent.SortColumn { col_name: col_name.clone() }))
                 v.text_box("col_name", title, .Hug, .Hug, name_st)

@@ -129,6 +129,10 @@ test "ConnectionSpec Show redacts passwords" {
     let no_password_shown: str = "${no_password}"
     assert no_password_shown.contains("target: \"postgres://alice@db.local:5432/app?email=a@b\"")
     assert !no_password_shown.contains("postgres://alice:<REDACTED>")
+
+    let memory = ConnectionSpec.sqlite(":memory:", false)
+    let memory_shown: str = "${memory}"
+    assert memory_shown.contains("target: \":memory:\"")
 }
 
 test "CellVal display, JSON encoding, and compare" {

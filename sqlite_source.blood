@@ -8,10 +8,29 @@ pub struct SqliteSource {
 pub fn SqliteSource.open(spec: ConnectionSpec) -> SqliteSource needs { std.sys.Fs } fails { BloodhoundError } {
     if !(spec.kind is .Sqlite) { fail BloodhoundError.Config("Connection is not a SQLite database") }
     if spec.target.len() == 0u64 { fail BloodhoundError.Config("SQLite database path is empty") }
-    let src = SqliteSource { path: spec.target.clone(), read_only: spec.read_only }
-    let db = open_sqlite_db(src)?
-    defer bsqlite.Database.close(move db)
-    src
+    if spec.read_only {
+        let src = SqliteSource { path: spec.target.clone(), read_only: true }
+        let db = open_sqlite_db(src)?
+        defer bsqlite.Database.close(move db)
+        return src
+    }
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open_rw_trusted(spec.target)
+    match move opened {
+        .Ok(db) => {
+            bsqlite.Database.close(move db)
+            SqliteSource { path: spec.target.clone(), read_only: false }
+        },
+        .Err(e) => {
+            if e is .Unsupported {
+                let ro_db = try { bsqlite.Database.open(spec.target)? } catch {
+                    ro_err => fail BloodhoundError.Connection(bsqlite.error_text(ro_err))
+                }
+                bsqlite.Database.close(move ro_db)
+                return SqliteSource { path: spec.target.clone(), read_only: true }
+            }
+            fail BloodhoundError.Connection(bsqlite.error_text(e))
+        },
+    }
 }
 
 pub fn SqliteSource.list_tables(src: SqliteSource) -> Vec<TableInfo> needs { std.sys.Fs } fails { BloodhoundError } {
@@ -137,7 +156,7 @@ pub fn SqliteSource.exec_sql(src: SqliteSource, sql: str) -> QueryResult needs {
                 rows: [],
                 rows_affected: affected,
                 elapsed_ms: elapsed,
-                status_text: "${affected} rows affected",
+                status_text: if affected == 1u64 { "1 row affected" } else { "${affected} rows affected" },
             }
         },
     }
@@ -355,7 +374,6 @@ priv fn owned_int(move v: bsqlite.OwnedVal) -> i64 {
     }
 }
 
-
 priv fn check_sqlite_read_only(sql: str) -> () fails { BloodhoundError } {
     for kw in sql_tokens(sql) {
         if kw == "INSERT" || kw == "UPDATE" || kw == "DELETE" || kw == "CREATE" || kw == "ALTER"
@@ -368,7 +386,7 @@ priv fn check_sqlite_read_only(sql: str) -> () fails { BloodhoundError } {
 }
 
 priv fn result_status(col_count: u64, row_count: u64, affected: u64) -> str {
-    if col_count > 0u64 { return "${row_count} rows" }
-    if affected > 0u64 { return "${affected} rows affected" }
+    if col_count > 0u64 { return if row_count == 1u64 { "1 row" } else { "${row_count} rows" } }
+    if affected > 0u64 { return if affected == 1u64 { "1 row affected" } else { "${affected} rows affected" } }
     "OK"
 }

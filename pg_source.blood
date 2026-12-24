@@ -270,7 +270,7 @@ pub fn pg_result_to_query_result(raw: pg.QueryResult, elapsed_ms: u64) -> QueryR
     } else if raw.command_tag.len() > 0u64 {
         raw.command_tag.clone()
     } else if affected > 0u64 {
-        "${affected} rows affected"
+        if affected == 1u64 { "1 row affected" } else { "${affected} rows affected" }
     } else {
         "OK"
     }
@@ -316,7 +316,7 @@ priv fn pg_take_last(results: Vec<pg.QueryResult>) -> pg.QueryResult {
 }
 
 priv fn pg_quote(ident: str) -> str fails { BloodhoundError } {
-    try { pg.quote_ident(ident)? } catch { e => fail BloodhoundError.Sql(pg_error_text(e)) }
+    try { pg.quote_ident(ident)? } catch { e => fail BloodhoundError.Sql(pg_error_message(e)) }
 }
 
 priv fn pg_where_suffix(page: PageSpec) -> str fails { BloodhoundError } {
@@ -453,132 +453,7 @@ priv fn pg_is_read_only_error(e: pg.Error) -> bool {
     }
 }
 
-priv fn pg_error_text(e: pg.Error) -> str {
-    let s: str = ""
-    std.Show.show(e, mut s)
-    s
-}
-
 priv fn redact_pg_error(e: pg.Error, spec: ConnectionSpec) -> str {
-    let text: str = pg_error_text(e)
-    pg_redact_text(text, spec)
-}
-
-priv fn pg_redact_text(text: str, spec: ConnectionSpec) -> str {
-    let out: str = text.clone()
-    let secrets: Vec<str> = pg_spec_secrets(spec)
-    for secret in secrets {
-        if secret.len() > 0u64 {
-            out = out.replace(secret, "<REDACTED>")
-        }
-    }
-    out
-}
-
-priv fn pg_spec_secrets(spec: ConnectionSpec) -> Vec<str> {
-    let out: Vec<str> = []
-    if spec.password.len() > 0u64 { out.push(spec.password.clone()) }
-    pg_collect_url_secrets(spec.target, mut out)
-    out
-}
-
-priv fn pg_collect_url_secrets(raw: str, mut out: Vec<str>) {
-    let n: u64 = raw.len()
-    if n == 0u64 { return }
-    let scheme_pos: u64 = std.text.find_from(raw, "://", 0u64) ?? n
-    let auth_start: u64 = if scheme_pos < n { scheme_pos + 3u64 } else { 0u64 }
-    let slash: u64 = std.text.find_from(raw, "/", auth_start) ?? n
-    let query: u64 = std.text.find_from(raw, "?", auth_start) ?? n
-    let frag: u64 = std.text.find_from(raw, "#", auth_start) ?? n
-    let auth_end: u64 = std.num.min<u64>(std.num.min<u64>(slash, query), frag)
-    let last_at_in_auth: u64 = n
-    let pos: u64 = auth_start
-    while pos < auth_end {
-        let hit: u64 = std.text.find_from(raw, "@", pos) ?? n
-        if hit >= auth_end { break }
-        last_at_in_auth = hit
-        pos = hit + 1u64
-    }
-    if last_at_in_auth < n {
-        let colon: u64 = std.text.find_from(raw, ":", auth_start) ?? n
-        if colon < last_at_in_auth {
-            pg_add_secret(raw, colon + 1u64, last_at_in_auth, mut out)
-        }
-        return
-    }
-    let colon: u64 = n
-    let scan: u64 = auth_start
-    while scan < auth_end {
-        let hit: u64 = std.text.find_from(raw, ":", scan) ?? n
-        if hit >= auth_end { break }
-        if !ascii_all_digits(raw, hit + 1u64, auth_end) {
-            colon = hit
-            break
-        }
-        scan = hit + 1u64
-    }
-    if colon >= n { return }
-    pg_add_secret(raw, colon + 1u64, auth_end, mut out)
-    let at: u64 = n
-    let p: u64 = colon + 1u64
-    while p < n {
-        let hit: u64 = std.text.find_from(raw, "@", p) ?? n
-        if hit >= n { break }
-        at = hit
-        p = hit + 1u64
-    }
-    let ext_end: u64 = if at < n { at } else { n }
-    if ext_end > auth_end {
-        pg_add_secret(raw, colon + 1u64, ext_end, mut out)
-    }
-}
-
-priv fn pg_add_secret(raw: str, start: u64, end: u64, mut out: Vec<str>) {
-    if end <= start { return }
-    let s: str = ""
-    s.push(raw[start..end])
-    if s.len() == 0u64 { return }
-    out.push(s.clone())
-    match percent_decode(s) {
-        .Some(decoded) => {
-            if decoded.len() > 0u64 && decoded != s { out.push(move decoded) }
-        },
-        .None => (),
-    }
-}
-
-priv fn percent_decode(raw: str) -> Option<str> {
-    let bs: [u8] = raw
-    let n: u64 = bs.len()
-    let out: Vec<u8> = []
-    let i: u64 = 0u64
-    while i < n {
-        let b: u8 = bs[i]
-        if b == 37u8 && i + 2u64 < n {
-            let hi: Option<u8> = hex_digit(bs[i + 1u64])
-            let lo: Option<u8> = hex_digit(bs[i + 2u64])
-            match (hi, lo) {
-                (.Some(h), .Some(l)) => {
-                    out.push(h * 16u8 + l)
-                    i += 3u64
-                },
-                _ => {
-                    out.push(b)
-                    i += 1u64
-                },
-            }
-        } else {
-            out.push(b)
-            i += 1u64
-        }
-    }
-    decode_utf8_opt(out.view_of())
-}
-
-priv fn hex_digit(b: u8) -> Option<u8> {
-    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
-    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
-    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
-    .None
+    redact_pg_error_msg(e, spec.target, spec.password)
 }
 
