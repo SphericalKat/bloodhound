@@ -18,9 +18,9 @@ pub fn PgSource.connect(spec: ConnectionSpec) -> PgSource needs { std.sys.Net, s
 pub fn PgSource.list_tables(src: PgSource) -> Vec<TableInfo> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
     let conn = pg_connect_spec(src.spec)?
     defer pg.Conn.close(move conn)
-    if src.spec.read_only { pg_enforce_read_only(mut conn)? }
+    if src.spec.read_only { pg_enforce_read_only(mut conn, src.spec)? }
     let sql: str = "SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY table_schema, table_name"
-    let raw: pg.QueryResult = pg_last_result(mut conn, sql)?
+    let raw: pg.QueryResult = pg_last_result(mut conn, sql, src.spec)?
     let qr: QueryResult = pg_result_to_query_result(raw, 0u64)
     let out: Vec<TableInfo> = []
     for row in move qr.rows {
@@ -48,12 +48,12 @@ pub fn PgSource.list_tables(src: PgSource) -> Vec<TableInfo> needs { std.sys.Net
 pub fn PgSource.inspect_columns(src: PgSource, schema: str, table: str) -> Vec<ColumnInfo> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
     let conn = pg_connect_spec(src.spec)?
     defer pg.Conn.close(move conn)
-    if src.spec.read_only { pg_enforce_read_only(mut conn)? }
+    if src.spec.read_only { pg_enforce_read_only(mut conn, src.spec)? }
     let sql: str = "SELECT c.column_name, c.data_type, c.is_nullable, c.column_default, EXISTS (SELECT 1 FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = c.table_schema AND tc.table_name = c.table_name AND kcu.column_name = c.column_name) AS is_pk FROM information_schema.columns c WHERE c.table_schema = $1 AND c.table_name = $2 ORDER BY c.ordinal_position"
     let raw: pg.QueryResult = try {
         conn.query(sql, [pg.Param.text(schema), pg.Param.text(table)], 0u64, .None)?
     } catch {
-        e => fail BloodhoundError.Sql(pg_error_text(e))
+        e => fail BloodhoundError.Sql(redact_pg_error(e, src.spec))
     }
     let qr: QueryResult = pg_result_to_query_result(raw, 0u64)
     let out: Vec<ColumnInfo> = []
@@ -107,14 +107,18 @@ pub fn PgSource.inspect_columns(src: PgSource, schema: str, table: str) -> Vec<C
 pub fn PgSource.browse_page(src: PgSource, schema: str, table: str, page: PageSpec) -> QueryResult needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
     let conn = pg_connect_spec(src.spec)?
     defer pg.Conn.close(move conn)
-    if src.spec.read_only { pg_enforce_read_only(mut conn)? }
+    if src.spec.read_only { pg_enforce_read_only(mut conn, src.spec)? }
     let browse_sql: str = pg_build_browse_sql(schema, table, page)?
     let count_sql: str = pg_build_count_sql(schema, table, page)?
+    if src.spec.read_only {
+        pg_check_read_only_sql(browse_sql)?
+        pg_check_read_only_sql(count_sql)?
+    }
     let timer = std.time.Timer.start()
-    let count_raw: pg.QueryResult = pg_last_result(mut conn, count_sql)?
+    let count_raw: pg.QueryResult = pg_last_result(mut conn, count_sql, src.spec)?
     let count_qr: QueryResult = pg_result_to_query_result(count_raw, 0u64)
     let total: u64 = pg_count_value(count_qr)
-    let browse_raw: pg.QueryResult = pg_last_result(mut conn, browse_sql)?
+    let browse_raw: pg.QueryResult = pg_last_result(mut conn, browse_sql, src.spec)?
     let elapsed: u64 = timer.elapsed_ms()
     let result: QueryResult = pg_result_to_query_result(browse_raw, elapsed)
     QueryResult { total_rows: .Some(total), ..result }
@@ -126,7 +130,7 @@ pub fn PgSource.exec_sql(src: PgSource, sql: str) -> QueryResult needs { std.sys
     if src.spec.read_only { pg_check_read_only_sql(q)? }
     let conn = pg_connect_spec(src.spec)?
     defer pg.Conn.close(move conn)
-    if src.spec.read_only { pg_enforce_read_only(mut conn)? }
+    if src.spec.read_only { pg_enforce_read_only(mut conn, src.spec)? }
     let timer = std.time.Timer.start()
     let results: Vec<pg.QueryResult> = try {
         conn.simple_query(q)?
@@ -135,7 +139,7 @@ pub fn PgSource.exec_sql(src: PgSource, sql: str) -> QueryResult needs { std.sys
             if src.spec.read_only && pg_is_read_only_error(e) {
                 fail BloodhoundError.ReadOnly("Connection is read-only")
             }
-            fail BloodhoundError.Sql(pg_error_text(e))
+            fail BloodhoundError.Sql(redact_pg_error(e, src.spec))
         }
     }
     let elapsed: u64 = timer.elapsed_ms()
@@ -171,21 +175,43 @@ pub fn pg_config_from_spec(spec: ConnectionSpec) -> pg.Config fails { Bloodhound
 }
 
 pub fn pg_check_read_only_sql(sql: str) -> () fails { BloodhoundError } {
-    let kw: str = sql_leading_keyword(sql)
-    if kw == "INSERT" || kw == "UPDATE" || kw == "DELETE" || kw == "DROP" || kw == "ALTER"
-        || kw == "TRUNCATE" || kw == "CREATE" || kw == "REPLACE" || kw == "MERGE" || kw == "GRANT"
-        || kw == "REVOKE" || kw == "VACUUM" || kw == "REINDEX" || kw == "COPY" || kw == "CALL"
-        || kw == "DO" || kw == "LOCK" || kw == "COMMENT"
-    {
+    let tokens: Vec<str> = sql_tokens(sql)
+    let stmt_count: u64 = 0u64
+    let in_stmt: bool = false
+    for t in tokens {
+        if t == ";" {
+            if in_stmt {
+                stmt_count += 1u64
+                in_stmt = false
+            }
+            continue
+        }
+        in_stmt = true
+        if t == "INTO" || pg_forbidden_keyword(t) {
+            fail BloodhoundError.ReadOnly("Connection is read-only")
+        }
+    }
+    if in_stmt { stmt_count += 1u64 }
+    if stmt_count > 1u64 {
         fail BloodhoundError.ReadOnly("Connection is read-only")
     }
+}
+
+priv fn pg_forbidden_keyword(t: str) -> bool {
+    t == "INSERT" || t == "UPDATE" || t == "DELETE" || t == "MERGE" || t == "CREATE"
+        || t == "ALTER" || t == "DROP" || t == "TRUNCATE" || t == "REPLACE" || t == "GRANT"
+        || t == "REVOKE" || t == "VACUUM" || t == "REINDEX" || t == "COPY" || t == "CALL"
+        || t == "DO" || t == "LOCK" || t == "COMMENT" || t == "SET" || t == "RESET"
+        || t == "DISCARD" || t == "BEGIN" || t == "START" || t == "COMMIT" || t == "ROLLBACK"
+        || t == "SAVEPOINT" || t == "RELEASE" || t == "PREPARE" || t == "EXECUTE"
+        || t == "DEALLOCATE" || t == "CLUSTER" || t == "REFRESH" || t == "REASSIGN"
 }
 
 pub fn pg_build_browse_sql(schema: str, table: str, page: PageSpec) -> str fails { BloodhoundError } {
     let qs: str = pg_quote(schema)?
     let qt: str = pg_quote(table)?
     let sql: str = "SELECT * FROM ${qs}.${qt}"
-    let where_sql: str = pg_where_suffix(page)
+    let where_sql: str = pg_where_suffix(page)?
     sql.push(where_sql)
     match page.order_by {
         .Some(col) => {
@@ -236,9 +262,10 @@ pub fn pg_result_to_query_result(raw: pg.QueryResult, elapsed_ms: u64) -> QueryR
         rows_out.push(RowData { cells: move cells })
     }
     let row_count: u64 = rows_out.len()
-    let affected: u64 = std.num.max<i64>(raw.rows_affected, 0i64).to_u64()
+    let reported_affected: u64 = std.num.max<i64>(raw.rows_affected, 0i64).to_u64()
+    let affected: u64 = if raw.command_tag.starts_with("SELECT") { 0u64 } else { reported_affected }
     let status: str = if columns.len() > 0u64 {
-        "${row_count} rows"
+        pg_row_label(row_count)
     } else if raw.command_tag.len() > 0u64 {
         raw.command_tag.clone()
     } else if affected > 0u64 {
@@ -260,19 +287,19 @@ priv fn pg_connect_spec(spec: ConnectionSpec) -> pg.Conn needs { std.sys.Net, st
     try { pg.connect(cfg)? } catch { e => fail BloodhoundError.Connection(redact_pg_error(e, spec)) }
 }
 
-priv fn pg_enforce_read_only(mut conn: pg.Conn) -> () needs { std.sys.Net, std.sys.Poll } fails { BloodhoundError } {
+priv fn pg_enforce_read_only(mut conn: pg.Conn, spec: ConnectionSpec) -> () needs { std.sys.Net, std.sys.Poll } fails { BloodhoundError } {
     let _ = try {
         conn.simple_query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")?
     } catch {
-        e => fail BloodhoundError.Sql(pg_error_text(e))
+        e => fail BloodhoundError.Sql(redact_pg_error(e, spec))
     }
 }
 
-priv fn pg_last_result(mut conn: pg.Conn, sql: str) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { BloodhoundError } {
+priv fn pg_last_result(mut conn: pg.Conn, sql: str, spec: ConnectionSpec) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { BloodhoundError } {
     let results: Vec<pg.QueryResult> = try {
         conn.simple_query(sql)?
     } catch {
-        e => fail BloodhoundError.Sql(pg_error_text(e))
+        e => fail BloodhoundError.Sql(redact_pg_error(e, spec))
     }
     pg_take_last(results)
 }
@@ -291,11 +318,18 @@ priv fn pg_quote(ident: str) -> str fails { BloodhoundError } {
     try { pg.quote_ident(ident)? } catch { e => fail BloodhoundError.Sql(pg_error_text(e)) }
 }
 
-priv fn pg_where_suffix(page: PageSpec) -> str {
+priv fn pg_where_suffix(page: PageSpec) -> str fails { BloodhoundError } {
     match page.filter_expr {
         .Some(f) => {
             let t: str = f.trim()
-            if t.len() > 0u64 { " WHERE ${t}" } else { "" }
+            if t.len() > 0u64 {
+                if std.text.contains(t, ";") {
+                    fail BloodhoundError.Sql("Filter expression cannot contain a semicolon")
+                }
+                " WHERE ${t}"
+            } else {
+                ""
+            }
         },
         .None => "",
     }
@@ -305,8 +339,12 @@ priv fn pg_build_count_sql(schema: str, table: str, page: PageSpec) -> str fails
     let qs: str = pg_quote(schema)?
     let qt: str = pg_quote(table)?
     let sql: str = "SELECT COUNT(*) FROM ${qs}.${qt}"
-    sql.push(pg_where_suffix(page))
+    sql.push(pg_where_suffix(page)?)
     sql
+}
+
+priv fn pg_row_label(n: u64) -> str {
+    if n == 1u64 { "1 row" } else { "${n} rows" }
 }
 
 priv fn pg_count_value(qr: QueryResult) -> u64 {
@@ -422,7 +460,124 @@ priv fn pg_error_text(e: pg.Error) -> str {
 
 priv fn redact_pg_error(e: pg.Error, spec: ConnectionSpec) -> str {
     let text: str = pg_error_text(e)
-    if spec.password.len() == 0u64 { return text }
-    text.replace(spec.password, "<REDACTED>")
+    pg_redact_text(text, spec)
+}
+
+priv fn pg_redact_text(text: str, spec: ConnectionSpec) -> str {
+    let out: str = text.clone()
+    let secrets: Vec<str> = pg_spec_secrets(spec)
+    for secret in secrets {
+        if secret.len() > 0u64 {
+            out = out.replace(secret, "<REDACTED>")
+        }
+    }
+    out
+}
+
+priv fn pg_spec_secrets(spec: ConnectionSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    if spec.password.len() > 0u64 { out.push(spec.password.clone()) }
+    pg_collect_url_secrets(spec.target, mut out)
+    out
+}
+
+priv fn pg_collect_url_secrets(raw: str, mut out: Vec<str>) {
+    let n: u64 = raw.len()
+    if n == 0u64 { return }
+    let scheme_pos: u64 = std.text.find_from(raw, "://", 0u64) ?? n
+    let auth_start: u64 = if scheme_pos < n { scheme_pos + 3u64 } else { 0u64 }
+    let slash: u64 = std.text.find_from(raw, "/", auth_start) ?? n
+    let query: u64 = std.text.find_from(raw, "?", auth_start) ?? n
+    let frag: u64 = std.text.find_from(raw, "#", auth_start) ?? n
+    let auth_end: u64 = std.num.min<u64>(std.num.min<u64>(slash, query), frag)
+    let last_at_in_auth: u64 = n
+    let pos: u64 = auth_start
+    while pos < auth_end {
+        let hit: u64 = std.text.find_from(raw, "@", pos) ?? n
+        if hit >= auth_end { break }
+        last_at_in_auth = hit
+        pos = hit + 1u64
+    }
+    if last_at_in_auth < n {
+        let colon: u64 = std.text.find_from(raw, ":", auth_start) ?? n
+        if colon < last_at_in_auth {
+            pg_add_secret(raw, colon + 1u64, last_at_in_auth, mut out)
+        }
+        return
+    }
+    let colon: u64 = n
+    let scan: u64 = auth_start
+    while scan < auth_end {
+        let hit: u64 = std.text.find_from(raw, ":", scan) ?? n
+        if hit >= auth_end { break }
+        if !ascii_all_digits(raw, hit + 1u64, auth_end) {
+            colon = hit
+            break
+        }
+        scan = hit + 1u64
+    }
+    if colon >= n { return }
+    pg_add_secret(raw, colon + 1u64, auth_end, mut out)
+    let at: u64 = n
+    let p: u64 = colon + 1u64
+    while p < n {
+        let hit: u64 = std.text.find_from(raw, "@", p) ?? n
+        if hit >= n { break }
+        at = hit
+        p = hit + 1u64
+    }
+    let ext_end: u64 = if at < n { at } else { n }
+    if ext_end > auth_end {
+        pg_add_secret(raw, colon + 1u64, ext_end, mut out)
+    }
+}
+
+priv fn pg_add_secret(raw: str, start: u64, end: u64, mut out: Vec<str>) {
+    if end <= start { return }
+    let s: str = ""
+    s.push(raw[start..end])
+    if s.len() == 0u64 { return }
+    out.push(s.clone())
+    match percent_decode(s) {
+        .Some(decoded) => {
+            if decoded.len() > 0u64 && decoded != s { out.push(move decoded) }
+        },
+        .None => (),
+    }
+}
+
+priv fn percent_decode(raw: str) -> Option<str> {
+    let bs: [u8] = raw
+    let n: u64 = bs.len()
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 37u8 && i + 2u64 < n {
+            let hi: Option<u8> = hex_digit(bs[i + 1u64])
+            let lo: Option<u8> = hex_digit(bs[i + 2u64])
+            match (hi, lo) {
+                (.Some(h), .Some(l)) => {
+                    out.push(h * 16u8 + l)
+                    i += 3u64
+                },
+                _ => {
+                    out.push(b)
+                    i += 1u64
+                },
+            }
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    decode_utf8_opt(out.view_of())
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
 }
 

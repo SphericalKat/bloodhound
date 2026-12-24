@@ -54,36 +54,7 @@ pub fn SqliteSource.inspect_columns(src: SqliteSource, table: str) -> Vec<Column
         }
         return []
     }
-    let out: Vec<ColumnInfo> = []
-    for row in move rs.rows {
-        let name: str = ""
-        let data_type: str = ""
-        let notnull: bool = false
-        let default_expr: Option<str> = .None
-        let pk: bool = false
-        let j: u64 = 0u64
-        for v in move row.vals {
-            if j == 1u64 {
-                name = owned_text(move v)
-            } else if j == 2u64 {
-                data_type = owned_text(move v)
-            } else if j == 3u64 {
-                notnull = owned_int(move v) != 0i64
-            } else if j == 4u64 {
-                if !v.is_null() { default_expr = .Some(owned_text(move v)) }
-            } else if j == 5u64 {
-                pk = owned_int(move v) > 0i64
-            }
-            j += 1u64
-        }
-        out.push(ColumnInfo {
-            name: move name,
-            data_type: move data_type,
-            nullable: !notnull,
-            is_primary_key: pk,
-            default_expr: move default_expr,
-        })
-    }
+    let out: Vec<ColumnInfo> = column_infos_from_table_info(move rs.rows)
     out
 }
 
@@ -97,10 +68,21 @@ pub fn SqliteSource.browse_page(src: SqliteSource, table: str, page: PageSpec) -
     let count_rs = try { db.query(count_sql)? } catch { e => fail sqlite_error(e, false) }
     let total: u64 = sqlite_count_value(count_rs)
     let order_sql: str = order_clause(page)
+    let pragma_sql: str = "PRAGMA table_info(${quoted})"
+    let pragma_rs = try { db.query(pragma_sql)? } catch { e => fail sqlite_error(e, false) }
+    let table_cols: Vec<ColumnInfo> = if pragma_rs.rows.len() == 0u64 {
+        []
+    } else {
+        column_infos_from_table_info(move pragma_rs.rows)
+    }
     let select_sql: str = "SELECT * FROM ${quoted}${where_sql}${order_sql} LIMIT ${page.limit} OFFSET ${page.offset}"
     let rs = try { db.query(select_sql)? } catch { e => fail sqlite_error(e, false) }
     let elapsed: u64 = timer.elapsed_ms()
-    let cols: Vec<ColumnInfo> = columns_from_specs(rs.columns.view_of())
+    let cols: Vec<ColumnInfo> = if table_cols.len() == 0u64 {
+        columns_from_specs(rs.columns.view_of())
+    } else {
+        columns_with_table_meta(rs.columns.view_of(), table_cols.view_of())
+    }
     let rows: Vec<RowData> = rows_from_rs(move rs.rows, cols.view_of())
     QueryResult {
         columns: move cols,
@@ -221,6 +203,40 @@ priv fn sqlite_count_value(rs: bsqlite.RowSet) -> u64 {
     std.num.max<i64>(n, 0i64).to_u64()
 }
 
+priv fn column_infos_from_table_info(move rows: Vec<bsqlite.OutRow>) -> Vec<ColumnInfo> {
+    let out: Vec<ColumnInfo> = []
+    for row in move rows {
+        let name: str = ""
+        let data_type: str = ""
+        let notnull: bool = false
+        let default_expr: Option<str> = .None
+        let pk: bool = false
+        let j: u64 = 0u64
+        for v in move row.vals {
+            if j == 1u64 {
+                name = owned_text(move v)
+            } else if j == 2u64 {
+                data_type = owned_text(move v)
+            } else if j == 3u64 {
+                notnull = owned_int(move v) != 0i64
+            } else if j == 4u64 {
+                if !v.is_null() { default_expr = .Some(owned_text(move v)) }
+            } else if j == 5u64 {
+                pk = owned_int(move v) > 0i64
+            }
+            j += 1u64
+        }
+        out.push(ColumnInfo {
+            name: move name,
+            data_type: move data_type,
+            nullable: !notnull,
+            is_primary_key: pk,
+            default_expr: move default_expr,
+        })
+    }
+    out
+}
+
 priv fn columns_from_specs(specs: [bsqlite.ColSpec]) -> Vec<ColumnInfo> {
     let out: Vec<ColumnInfo> = []
     for c in specs {
@@ -235,6 +251,23 @@ priv fn columns_from_specs(specs: [bsqlite.ColSpec]) -> Vec<ColumnInfo> {
             is_primary_key: c.pk,
             default_expr: move default_expr,
         })
+    }
+    out
+}
+
+priv fn columns_with_table_meta(specs: [bsqlite.ColSpec], meta: [ColumnInfo]) -> Vec<ColumnInfo> {
+    let base: Vec<ColumnInfo> = columns_from_specs(specs)
+    let out: Vec<ColumnInfo> = []
+    for b in base {
+        let matched: bool = for m in meta {
+            if m.name == b.name {
+                out.push(m.clone())
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched { out.push(b.clone()) }
     }
     out
 }
@@ -261,7 +294,7 @@ priv fn sqlite_cell(move v: bsqlite.OwnedVal, decl: str) -> CellVal {
     match move v {
         .Null => .Null,
         .Int(i) => {
-            if decl_contains(decl, "BOOL") && (i == 0i64 || i == 1i64) {
+            if decl_is_bool(decl) && (i == 0i64 || i == 1i64) {
                 .Bool(i != 0i64)
             } else {
                 .Int(i)
@@ -281,6 +314,11 @@ priv fn sqlite_cell(move v: bsqlite.OwnedVal, decl: str) -> CellVal {
 
 priv fn decl_contains(decl: str, needle: str) -> bool {
     std.text.contains(std.text.upper(decl), needle)
+}
+
+priv fn decl_is_bool(decl: str) -> bool {
+    let u: str = std.text.upper(decl.trim())
+    u == "BOOL" || u == "BOOLEAN"
 }
 
 priv fn owned_text(move v: bsqlite.OwnedVal) -> str {
@@ -319,12 +357,13 @@ priv fn owned_int(move v: bsqlite.OwnedVal) -> i64 {
 
 
 priv fn check_sqlite_read_only(sql: str) -> () fails { BloodhoundError } {
-    let kw: str = sql_leading_keyword(sql)
-    if kw == "INSERT" || kw == "UPDATE" || kw == "DELETE" || kw == "CREATE" || kw == "ALTER"
-        || kw == "DROP" || kw == "REPLACE" || kw == "VACUUM" || kw == "ATTACH" || kw == "DETACH"
-        || kw == "REINDEX"
-    {
-        fail BloodhoundError.ReadOnly("Connection is read-only")
+    for kw in sql_tokens(sql) {
+        if kw == "INSERT" || kw == "UPDATE" || kw == "DELETE" || kw == "CREATE" || kw == "ALTER"
+            || kw == "DROP" || kw == "REPLACE" || kw == "VACUUM" || kw == "ATTACH" || kw == "DETACH"
+            || kw == "REINDEX"
+        {
+            fail BloodhoundError.ReadOnly("Connection is read-only")
+        }
     }
 }
 

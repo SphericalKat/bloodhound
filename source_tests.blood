@@ -114,6 +114,21 @@ test "ConnectionSpec Show redacts passwords" {
     let plain = ConnectionSpec.file(.Csv, "/tmp/data.csv")
     let plain_shown: str = "${plain}"
     assert plain_shown.contains("/tmp/data.csv")
+
+    let missing_at = ConnectionSpec { kind: .Postgres, target: "postgres://alice:s3cr3t" }
+    let missing_at_shown: str = "${missing_at}"
+    assert missing_at_shown.contains("postgres://alice:<REDACTED>")
+    assert !missing_at_shown.contains("s3cr3t")
+
+    let query_at = ConnectionSpec { kind: .Postgres, target: "postgres://alice:sec?ret@db.local/app" }
+    let query_at_shown: str = "${query_at}"
+    assert query_at_shown.contains("postgres://alice:<REDACTED>@db.local/app")
+    assert !query_at_shown.contains("sec?ret")
+
+    let no_password = ConnectionSpec { kind: .Postgres, target: "postgres://alice@db.local:5432/app?email=a@b" }
+    let no_password_shown: str = "${no_password}"
+    assert no_password_shown.contains("target: \"postgres://alice@db.local:5432/app?email=a@b\"")
+    assert !no_password_shown.contains("postgres://alice:<REDACTED>")
 }
 
 test "CellVal display, JSON encoding, and compare" {
@@ -260,6 +275,18 @@ test "SqliteSource lifecycle and queries" {
         assert ada_page.rows.len() == 1u64
         assert ada_page.columns.len() == 7u64
         assert ada_page.columns[2].data_type == "BOOLEAN"
+        let ci: u64 = 0u64
+        while ci < cols.len() {
+            assert ada_page.columns[ci].name == cols[ci].name
+            assert ada_page.columns[ci].data_type == cols[ci].data_type
+            assert ada_page.columns[ci].nullable == cols[ci].nullable
+            assert ada_page.columns[ci].is_primary_key == cols[ci].is_primary_key
+            assert ada_page.columns[ci].default_expr == cols[ci].default_expr
+            ci += 1u64
+        }
+        assert ada_page.columns[0].is_primary_key
+        assert !ada_page.columns[1].nullable
+        assert ada_page.columns[2].default_expr == .Some("1")
         let ada = ada_page.rows[0].cells
         assert st_int_is(ada[0], 1i64)
         assert st_text_is(ada[1], "Ada")
@@ -338,6 +365,7 @@ test "SqliteSource read-only rejects writes" {
         assert st_sqlite_readonly_error(ro, "DROP TABLE t")
         assert st_sqlite_readonly_error(ro, "  -- comment\nDELETE FROM t")
         assert st_sqlite_readonly_error(ro, "/* c */ INSERT INTO t (name) VALUES ('w')")
+        assert st_sqlite_readonly_error(ro, "WITH x AS (DELETE FROM t) SELECT * FROM x")
 
         let bad_kind = ConnectionSpec { kind: .Csv, target: "/ro.db" }
         let kind_err: Option<BloodhoundError> = try {
@@ -428,18 +456,22 @@ test "PgSource config parsing and redaction" {
 }
 
 test "PgSource read-only SQL guard" {
-    let allowed: [str; 6] = [
+    let allowed: [str; 10] = [
         "SELECT 1",
         "  with x as (select 1) select * from x",
         "EXPLAIN SELECT 1",
         "SHOW server_version",
         "-- comment\nSELECT 1",
         "/* comment */ SELECT 1",
+        "SELECT 'DELETE FROM t'",
+        "SELECT \"delete\" FROM t",
+        "SELECT $$$$DELETE FROM t$$$$",
+        "SELECT $$tag$$SET x$$tag$$",
     ]
     for sql in allowed {
         assert !st_pg_readonly_blocked(sql)
     }
-    let blocked: [str; 7] = [
+    let blocked: [str; 14] = [
         "INSERT INTO t VALUES (1)",
         "update t set x = 1",
         "DELETE FROM t",
@@ -447,6 +479,13 @@ test "PgSource read-only SQL guard" {
         "ALTER TABLE t ADD COLUMN x INT",
         "TRUNCATE t",
         "-- comment\nDELETE FROM t",
+        "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x",
+        "SELECT 1; DELETE FROM t",
+        "SELECT 1; SELECT 2",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+        "EXPLAIN ANALYZE DELETE FROM t",
+        "/* /* */ */ DELETE FROM t",
+        "SELECT * INTO new_table FROM t",
     ]
     for sql in blocked {
         assert st_pg_readonly_blocked(sql)
@@ -473,6 +512,7 @@ test "PgSource browse SQL builder" {
 
     assert st_pg_browse_error("public", "", PageSpec.default())
     assert st_pg_browse_error("", "users", PageSpec.default())
+    assert st_pg_browse_error("public", "users", PageSpec { filter_expr: .Some("1 = 1; DELETE FROM users") })
 }
 
 priv fn st_pg_field(name: str, oid: u32) -> pg.FieldDesc {
@@ -527,6 +567,8 @@ test "PgSource result mapping" {
     assert qr.elapsed_ms == 7u64
     assert qr.columns.len() == 8u64
     assert qr.rows.len() == 2u64
+    assert qr.rows_affected == 0u64
+    assert qr.status_text == "2 rows"
     assert qr.columns[0].name == "ok" && qr.columns[0].data_type == "boolean"
     assert qr.columns[1].data_type == "bigint"
     assert qr.columns[2].data_type == "double precision"

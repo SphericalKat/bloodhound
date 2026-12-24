@@ -184,11 +184,7 @@ pub fn CellVal.write_json(c: CellVal, mut w: std.json.Writer) {
         },
         .Text(s) => w.str(s),
         .Json(s) => {
-            if json_valid(s) {
-                try { w.raw(s)? } catch { std.json.Bad { .. } => w.str(s) }
-            } else {
-                w.str(s)
-            }
+            try { w.raw(s)? } catch { std.json.Bad { .. } => w.str(s) }
         },
         .Blob(_) => w.str(c.display_text()),
     }
@@ -314,7 +310,7 @@ pub fn PageSpec.default() -> PageSpec {
 }
 
 pub fn PageSpec.next_page(p: PageSpec) -> PageSpec {
-    PageSpec { offset: p.offset + p.limit, ..p.clone() }
+    PageSpec { offset: std.u64.saturating_add(p.offset, p.limit), ..p.clone() }
 }
 
 pub fn PageSpec.prev_page(p: PageSpec) -> PageSpec {
@@ -356,22 +352,60 @@ priv fn redact_target(raw: str) -> str {
     let query: u64 = std.text.find_from(raw, "?", auth_start) ?? n
     let frag: u64 = std.text.find_from(raw, "#", auth_start) ?? n
     let auth_end: u64 = std.num.min<u64>(std.num.min<u64>(slash, query), frag)
-    let at: u64 = n
+    let last_at_in_auth: u64 = n
     let pos: u64 = auth_start
-    while pos < n {
+    while pos < auth_end {
         let hit: u64 = std.text.find_from(raw, "@", pos) ?? n
-        if hit >= n || hit > auth_end { break }
-        at = hit
+        if hit >= auth_end { break }
+        last_at_in_auth = hit
         pos = hit + 1u64
     }
-    if at >= n { return raw.clone() }
-    let colon: u64 = std.text.find_from(raw, ":", auth_start) ?? n
-    if colon >= at { return raw.clone() }
+    if last_at_in_auth < n {
+        let colon: u64 = std.text.find_from(raw, ":", auth_start) ?? n
+        if colon >= last_at_in_auth { return raw.clone() }
+        let out: str = ""
+        out.push(raw[0u64..(colon + 1u64)])
+        out.push("<REDACTED>")
+        out.push(raw[last_at_in_auth..n])
+        return out
+    }
+    let colon: u64 = n
+    let scan: u64 = auth_start
+    while scan < auth_end {
+        let hit: u64 = std.text.find_from(raw, ":", scan) ?? n
+        if hit >= auth_end { break }
+        if !ascii_all_digits(raw, hit + 1u64, auth_end) {
+            colon = hit
+            break
+        }
+        scan = hit + 1u64
+    }
+    if colon >= n { return raw.clone() }
+    let at: u64 = n
+    let p: u64 = colon + 1u64
+    while p < n {
+        let hit: u64 = std.text.find_from(raw, "@", p) ?? n
+        if hit >= n { break }
+        at = hit
+        p = hit + 1u64
+    }
     let out: str = ""
     out.push(raw[0u64..(colon + 1u64)])
     out.push("<REDACTED>")
-    out.push(raw[at..n])
+    if at < n { out.push(raw[at..n]) }
     out
+}
+
+priv fn ascii_all_digits(s: str, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let bs: [u8] = s
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bs[i]
+        if b < 48u8 || b > 57u8 { return false }
+        i += 1u64
+    }
+    true
 }
 
 priv fn cell_rank(c: CellVal) -> u64 {
@@ -408,16 +442,6 @@ priv fn cmp_int_float(i: i64, f: f64) -> Ordering {
     .Equal
 }
 
-priv fn json_valid(s: str) -> bool {
-    let ok: bool = try {
-        let _ = std.json.Doc.parse(s)?
-        true
-    } catch {
-        std.json.Bad { .. } => false
-    }
-    ok
-}
-
 priv fn decode_utf8_opt(bytes: [u8]) -> Option<str> {
     let out: Option<str> = try {
         .Some(std.text.from_utf8_slice(bytes)?)
@@ -437,35 +461,104 @@ priv fn parse_i64_opt(s: str) -> Option<i64> {
     out
 }
 
-priv fn sql_leading_keyword(sql: str) -> str {
+priv fn sql_tokens(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
     let bs: [u8] = sql
     let n: u64 = bs.len()
     let i: u64 = 0u64
     while i < n {
         let b: u8 = bs[i]
-        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\x0c' || b == '\x0b' {
             i += 1u64
         } else if b == '-' && i + 1u64 < n && bs[i + 1u64] == '-' {
             i += 2u64
             while i < n && bs[i] != '\n' { i += 1u64 }
         } else if b == '/' && i + 1u64 < n && bs[i + 1u64] == '*' {
             i += 2u64
-            while i + 1u64 < n && !(bs[i] == '*' && bs[i + 1u64] == '/') { i += 1u64 }
-            if i + 1u64 < n { i += 2u64 } else { i = n }
-        } else {
-            break
-        }
-    }
-    let start: u64 = i
-    while i < n {
-        let b: u8 = bs[i]
-        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' {
+            let depth: u64 = 1u64
+            while i < n && depth > 0u64 {
+                if bs[i] == '/' && i + 1u64 < n && bs[i + 1u64] == '*' {
+                    depth += 1u64
+                    i += 2u64
+                } else if bs[i] == '*' && i + 1u64 < n && bs[i + 1u64] == '/' {
+                    depth -= 1u64
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+        } else if b == '\'' {
+            i += 1u64
+            while i < n {
+                if bs[i] == '\'' {
+                    if i + 1u64 < n && bs[i + 1u64] == '\'' {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+        } else if b == '"' {
+            i += 1u64
+            while i < n {
+                if bs[i] == '"' {
+                    if i + 1u64 < n && bs[i + 1u64] == '"' {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+        } else if b == '$' {
+            let tag_start: u64 = i + 1u64
+            let j: u64 = tag_start
+            let valid: bool = true
+            while j < n && bs[j] != '$' {
+                let c: u8 = bs[j]
+                let is_digit: bool = c >= 48u8 && c <= 57u8
+                if (sql_ident_char(c) && !(j == tag_start && is_digit)) {
+                    j += 1u64
+                } else {
+                    valid = false
+                    break
+                }
+            }
+            if valid && j < n && bs[j] == '$' {
+                let delim_end: u64 = j + 1u64
+                let delim: str = ""
+                delim.push(sql[i..delim_end])
+                let close: u64 = std.text.find_from(sql, delim, delim_end) ?? n
+                if close < n { i = close + delim.len() } else { i = n }
+            } else {
+                i += 1u64
+            }
+        } else if sql_ident_start(b) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && sql_ident_char(bs[i]) { i += 1u64 }
+            let w: str = ""
+            w.push(sql[start..i])
+            out.push(std.text.upper(w))
+        } else if b == ';' {
+            out.push(";")
             i += 1u64
         } else {
-            break
+            i += 1u64
         }
     }
-    let kw: str = ""
-    if i > start { kw.push(sql[start..i]) }
-    std.text.upper(kw)
+    out
+}
+
+priv fn sql_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn sql_ident_char(b: u8) -> bool {
+    sql_ident_start(b) || (b >= 48u8 && b <= 57u8) || b == 36u8
 }
