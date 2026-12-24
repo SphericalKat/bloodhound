@@ -1,13 +1,12 @@
 namespace bloodhound
 
-pub fn greet() -> str {
-    "hello from bloodhound\n"
-}
-
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
-}
-
-test "greets" {
-    assert greet() == "hello from bloodhound\n"
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        match prepare_entry() {
+            .Exit(code) => code,
+            .Gui(state) => ui.run("Bloodhound", 1280.0, 800.0, move state, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+                app_on(mut s, move msg, move cmds)
+            }),
+        }
+    }
 }
