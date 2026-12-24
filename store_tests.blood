@@ -1,0 +1,388 @@
+namespace bloodhound
+
+test "parse_target handles URIs and local paths" {
+    let pg = parse_target("postgres://alice:secret123@127.0.0.1:5433/analytics?sslmode=disable")?
+    assert pg.kind is .Postgres
+    assert pg.target == "postgres://alice:secret123@127.0.0.1:5433/analytics?sslmode=disable"
+    assert pg.name == "analytics"
+    assert pg.host == "127.0.0.1" && pg.port == 5433u16
+    assert pg.user == "alice" && pg.password == "secret123" && pg.database == "analytics"
+    assert !pg.read_only
+
+    let pg2 = parse_target("postgresql://bob@localhost/mydb")?
+    assert pg2.kind is .Postgres
+    assert pg2.target == "postgresql://bob@localhost/mydb"
+    assert pg2.name == "mydb"
+    assert pg2.host == "localhost" && pg2.port == 5432u16
+    assert pg2.user == "bob" && pg2.password == "" && pg2.database == "mydb"
+    assert !pg2.read_only
+
+    let s1 = parse_target("sqlite:///var/data/app.db")?
+    assert s1.kind is .Sqlite && s1.target == "/var/data/app.db" && s1.name == "/var/data/app.db"
+    assert !s1.read_only
+
+    let s2 = parse_target("sqlite://local.sqlite?mode=ro")?
+    assert s2.kind is .Sqlite && s2.target == "local.sqlite" && s2.read_only
+
+    let s3 = parse_target("sqlite://relative.db?read_only=true")?
+    assert s3.kind is .Sqlite && s3.target == "relative.db" && s3.read_only
+
+    let s4 = parse_target("sqlite://relative.db?read_only=1")?
+    assert s4.kind is .Sqlite && s4.target == "relative.db" && s4.read_only
+
+    let s5 = parse_target("sqlite://relative.db")?
+    assert s5.kind is .Sqlite && s5.target == "relative.db" && !s5.read_only
+
+    let mem = parse_target(":memory:")?
+    assert mem.kind is .Sqlite && mem.name == ":memory:" && mem.target == ":memory:" && !mem.read_only
+
+    let db = parse_target("data.db")?
+    assert db.kind is .Sqlite && db.name == "data.db" && db.target == "data.db" && !db.read_only
+
+    let db2 = parse_target("warehouse.SQLITE3")?
+    assert db2.kind is .Sqlite && db2.target == "warehouse.SQLITE3" && !db2.read_only
+
+    let db3 = parse_target("app.sqlite")?
+    assert db3.kind is .Sqlite && db3.target == "app.sqlite" && !db3.read_only
+
+    let pq = parse_target("events.Parquet")?
+    assert pq.kind is .Parquet && pq.target == "events.Parquet" && pq.read_only
+
+    let csvf = parse_target("users.csv")?
+    assert csvf.kind is .Csv && csvf.target == "users.csv" && csvf.read_only
+
+    let tsvf = parse_target("metrics.TSV")?
+    assert tsvf.kind is .Tsv && tsvf.target == "metrics.TSV" && tsvf.read_only
+
+    let trimmed = parse_target("  users.csv  ")?
+    assert trimmed.kind is .Csv && trimmed.target == "users.csv" && trimmed.read_only
+}
+
+test "parse_target rejects invalid targets without leaking passwords" {
+    match st_store_config_error("") {
+        .Some(m) => assert m.len() > 0u64,
+        .None => assert false,
+    }
+    match st_store_config_error("   ") {
+        .Some(m) => assert m.len() > 0u64,
+        .None => assert false,
+    }
+    match st_store_config_error("mysql://localhost/db") {
+        .Some(m) => assert m.len() > 0u64,
+        .None => assert false,
+    }
+    match st_store_config_error("notes.txt") {
+        .Some(m) => assert m.len() > 0u64,
+        .None => assert false,
+    }
+    match st_store_config_error("sqlite://") {
+        .Some(m) => assert m.len() > 0u64,
+        .None => assert false,
+    }
+    match st_store_config_error("sqlite://?mode=ro") {
+        .Some(m) => assert m.len() > 0u64,
+        .None => assert false,
+    }
+    match st_store_config_error("postgres://alice:secret123@:99999/db") {
+        .Some(m) => {
+            assert m.len() > 0u64
+            assert !m.contains("secret123")
+        },
+        .None => assert false,
+    }
+    match st_store_config_error("postgres://alice:secret123@/app") {
+        .Some(m) => {
+            assert m.len() > 0u64
+            assert !m.contains("Config(")
+            assert !m.contains("secret123")
+        },
+        .None => assert false,
+    }
+}
+
+test "redact_uri hides passwords and preserves safe URIs" {
+    let redacted = redact_uri("postgres://alice:secret123@db.local:5432/app?sslmode=disable")
+    assert redacted == "postgres://alice:<REDACTED>@db.local:5432/app?sslmode=disable"
+    assert !redacted.contains("secret123")
+
+    let encoded = redact_uri("postgres://alice:p%40ss%3Aword@db.local/app")
+    assert encoded == "postgres://alice:<REDACTED>@db.local/app"
+    assert !encoded.contains("p%40ss") && !encoded.contains("p@ss") && !encoded.contains("word")
+
+    let literal = redact_uri("postgres://alice:p@ss:word@db.local/app")
+    assert literal == "postgres://alice:<REDACTED>@db.local/app"
+    assert !literal.contains("p@ss") && !literal.contains("word")
+
+    let with_query = redact_uri("postgres://u:pw@host:5432/db?x=1#frag")
+    assert with_query == "postgres://u:<REDACTED>@host:5432/db?x=1#frag"
+    assert !with_query.contains("pw@")
+
+    assert redact_uri("postgres://bob@localhost/mydb") == "postgres://bob@localhost/mydb"
+    assert redact_uri("postgres://db.local:5432/app") == "postgres://db.local:5432/app"
+    assert redact_uri("/var/data/app.db") == "/var/data/app.db"
+    assert redact_uri("relative/users.csv") == "relative/users.csv"
+    assert redact_uri(":memory:") == ":memory:"
+    assert redact_uri("") == ""
+}
+
+test "display_connection never leaks credentials" {
+    let parsed = parse_target("postgres://alice:secret123@127.0.0.1:5433/analytics?sslmode=disable")?
+    let shown = display_connection(parsed)
+    assert shown == "analytics (alice@127.0.0.1:5433/analytics)"
+    assert !shown.contains("secret123")
+    let parsed_shown: str = "${parsed}"
+    assert !parsed_shown.contains("secret123")
+    assert parsed_shown.contains("<REDACTED>")
+
+    let saved = ConnectionSpec {
+        kind: .Postgres,
+        name: "prod",
+        target: "postgres://alice:s3cr3t!@db.local:5432/app",
+        host: "db.local",
+        port: 5432u16,
+        user: "alice",
+        password: "s3cr3t!",
+        database: "app",
+    }
+    let label = display_connection(saved)
+    assert label == "prod (alice@db.local:5432/app)"
+    assert !label.contains("s3cr3t!")
+
+    let no_name = ConnectionSpec {
+        kind: .Postgres,
+        target: "postgres://alice:s3cr3t!@db.local:5432/app",
+        host: "db.local",
+        user: "alice",
+        database: "app",
+    }
+    assert display_connection(no_name) == "alice@db.local:5432/app"
+
+    let fallback = ConnectionSpec { kind: .Postgres, target: "postgres://alice:s3cr3t!@db.local:5432/app" }
+    assert display_connection(fallback) == "postgres://alice:<REDACTED>@db.local:5432/app"
+    assert !display_connection(fallback).contains("s3cr3t!")
+
+    let csv_spec = ConnectionSpec.file(.Csv, "/tmp/users.csv")
+    assert display_connection(csv_spec) == "/tmp/users.csv"
+    let sqlite_spec = ConnectionSpec { kind: .Sqlite, name: "app.db", target: "/var/data/app.db" }
+    assert display_connection(sqlite_spec) == "app.db"
+    let unnamed = ConnectionSpec { kind: .Sqlite, target: "/var/data/app.db" }
+    assert display_connection(unnamed) == "/var/data/app.db"
+
+    let profile = SavedProfile { name: "prod", spec: saved.clone() }
+    let profile_shown: str = "${profile}"
+    assert !profile_shown.contains("s3cr3t!")
+}
+
+test "default_store_path honors environment" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("BLOODHOUND_CONFIG", "/custom/store.json")
+        assert default_store_path() == "/custom/store.json"
+
+        std.sys.Env.TestControl.unset("BLOODHOUND_CONFIG")
+        std.sys.Env.TestControl.set("HOME", "/home/alice")
+        assert default_store_path() == "/home/alice/.config/bloodhound/store.json"
+
+        std.sys.Env.TestControl.unset("HOME")
+        assert default_store_path() == ".bloodhound-store.json"
+
+        std.sys.Env.TestControl.set("BLOODHOUND_CONFIG", "")
+        std.sys.Env.TestControl.set("HOME", "")
+        assert default_store_path() == ".bloodhound-store.json"
+    }
+}
+
+test "ProfileStore loads missing files and upserts or removes profiles" {
+    provide { std.sys.MemFs } {
+        let missing = ProfileStore.load("/cfg/missing.json")?
+        assert missing.path == "/cfg/missing.json"
+        assert missing.data.profiles.len() == 0u64
+        assert missing.data.history.len() == 0u64
+
+        let store = ProfileStore.empty("/cfg/store.json")
+        assert store.path == "/cfg/store.json"
+        let prod_a = ConnectionSpec {
+            kind: .Postgres,
+            name: "prod",
+            target: "postgres://alice:secret123@db.local:5432/app",
+            host: "db.local",
+            port: 5432u16,
+            user: "alice",
+            password: "secret123",
+            database: "app",
+        }
+        let local = ConnectionSpec.sqlite("/data/local.db", false)
+        let prod_b = ConnectionSpec {
+            kind: .Postgres,
+            name: "prod",
+            target: "postgres://alice:newsecret@db2.local:5433/warehouse",
+            host: "db2.local",
+            port: 5433u16,
+            user: "alice",
+            password: "newsecret",
+            database: "warehouse",
+        }
+
+        store.upsert_profile("prod", prod_a)
+        store.upsert_profile("local", local)
+        assert store.data.profiles.len() == 2u64
+        assert store.data.profiles[0].name == "prod" && store.data.profiles[1].name == "local"
+
+        store.upsert_profile("prod", prod_b)
+        assert store.data.profiles.len() == 2u64
+        assert store.data.profiles[0].name == "prod"
+        assert store.data.profiles[0].spec.database == "warehouse"
+        assert store.data.profiles[1].name == "local"
+
+        assert store.remove_profile("local")
+        assert store.data.profiles.len() == 1u64
+        assert store.data.profiles[0].name == "prod"
+        assert !store.remove_profile("local")
+        assert store.data.profiles.len() == 1u64
+    }
+}
+
+test "ProfileStore history orders, deduplicates, caps, redacts, and clears" {
+    provide { std.sys.MemFs } {
+        let store = ProfileStore.empty("/cfg/store.json")
+        let prod = ConnectionSpec {
+            kind: .Postgres,
+            name: "prod",
+            target: "postgres://alice:secret123@db.local:5432/app",
+            host: "db.local",
+            port: 5432u16,
+            user: "alice",
+            password: "secret123",
+            database: "app",
+        }
+        let local = ConnectionSpec.sqlite("/data/local.db", false)
+
+        store.record_history(prod, "SELECT 1", 12u64, 1u64)
+        assert store.data.history.len() == 1u64
+        assert store.data.history[0].target_display == display_connection(prod)
+        assert !store.data.history[0].target_display.contains("secret123")
+        assert store.data.history[0].sql == "SELECT 1"
+        assert store.data.history[0].elapsed_ms == 12u64 && store.data.history[0].row_count == 1u64
+
+        store.record_history(prod, "  SELECT 2  ", 20u64, 2u64)
+        assert store.data.history.len() == 2u64
+        assert store.data.history[0].sql == "SELECT 2" && store.data.history[1].sql == "SELECT 1"
+
+        store.record_history(prod, "SELECT 2", 99u64, 7u64)
+        assert store.data.history.len() == 2u64
+        assert store.data.history[0].sql == "SELECT 2"
+        assert store.data.history[0].elapsed_ms == 99u64 && store.data.history[0].row_count == 7u64
+        assert store.data.history[1].sql == "SELECT 1"
+
+        store.record_history(local, "SELECT 2", 5u64, 1u64)
+        assert store.data.history.len() == 3u64
+        assert store.data.history[0].target_display == display_connection(local)
+
+        store.record_history(prod, "", 1u64, 0u64)
+        store.record_history(prod, "   \n\t ", 1u64, 0u64)
+        assert store.data.history.len() == 3u64
+
+        store.clear_history()
+        assert store.data.history.len() == 0u64
+
+        let i: u64 = 0u64
+        while i < 105u64 {
+            let q: str = "SELECT ${i}"
+            store.record_history(prod, q, i, i)
+            i += 1u64
+        }
+        assert store.data.history.len() == 100u64
+        assert store.data.history[0].sql == "SELECT 104"
+        assert store.data.history[99].sql == "SELECT 5"
+    }
+}
+
+test "ProfileStore saves nested directories and loads identical data" {
+    provide { std.sys.MemFs } {
+        let store = ProfileStore.empty("/deep/nested/dir/store.json")
+        let prod = ConnectionSpec {
+            kind: .Postgres,
+            name: "prod",
+            target: "postgres://alice:secret123@db.local:5432/app",
+            host: "db.local",
+            port: 5432u16,
+            user: "alice",
+            password: "secret123",
+            database: "app",
+        }
+        store.upsert_profile("prod", prod)
+        store.record_history(prod, "SELECT 42", 3u64, 1u64)
+        store.save()?
+
+        assert std.sys.Fs.exists("/deep/nested/dir")?
+        assert std.sys.Fs.exists("/deep/nested/dir/store.json")?
+
+        let loaded = ProfileStore.load("/deep/nested/dir/store.json")?
+        assert loaded.path == "/deep/nested/dir/store.json"
+        assert loaded.data == store.data
+        assert loaded.data.profiles.len() == 1u64
+        assert loaded.data.profiles[0].name == "prod"
+        assert loaded.data.profiles[0].spec.password == "secret123"
+        assert loaded.data.history.len() == 1u64
+        assert loaded.data.history[0].sql == "SELECT 42"
+        assert loaded.data.history[0].target_display == display_connection(prod)
+        assert !loaded.data.history[0].target_display.contains("secret123")
+        let raw = std.sys.Fs.read_text("/deep/nested/dir/store.json")?
+        assert raw.contains("SELECT 42")
+
+        let flat = ProfileStore.empty("flat_store.json")
+        flat.save()?
+        let flat_loaded = ProfileStore.load("flat_store.json")?
+        assert flat_loaded.path == "flat_store.json"
+        assert flat_loaded.data == flat.data
+    }
+}
+
+test "ProfileStore load rejects corrupt JSON with Format errors" {
+    provide { std.sys.MemFs } {
+        let _ = std.sys.write_text("/bad_store.json", "{ this is not json")?
+        let corrupt: Option<BloodhoundError> = try {
+            let _ = ProfileStore.load("/bad_store.json")?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        match corrupt {
+            .Some(e) => match e {
+                .Format(m) => assert m.len() > 0u64,
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        let _ = std.sys.write_text("/bad_shape.json", "{\"profiles\": 7, \"history\": []}")?
+        let shape: Option<BloodhoundError> = try {
+            let _ = ProfileStore.load("/bad_shape.json")?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        match shape {
+            .Some(e) => match e {
+                .Format(m) => assert m.len() > 0u64,
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+    }
+}
+
+priv fn st_store_config_error(raw: str) -> Option<str> {
+    let err: Option<BloodhoundError> = try {
+        let _ = parse_target(raw)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match err {
+        .Some(e) => match e {
+            .Config(m) => .Some(m),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}

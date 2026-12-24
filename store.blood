@@ -1,0 +1,378 @@
+namespace bloodhound
+
+@derive(Eq, Show, std.Json)
+pub struct SavedProfile {
+    pub name: str,
+    pub spec: ConnectionSpec,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HistoryEntry {
+    pub target_display: str,
+    pub sql: str,
+    pub elapsed_ms: u64 = 0u64,
+    pub row_count: u64 = 0u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StoreData {
+    pub profiles: Vec<SavedProfile>,
+    pub history: Vec<HistoryEntry>,
+}
+
+pub struct ProfileStore {
+    pub path: str,
+    pub data: StoreData,
+}
+
+pub fn parse_target(raw: str) -> ConnectionSpec fails { BloodhoundError } {
+    let trimmed: str = std.text.trim(raw)
+    if trimmed.len() == 0u64 { fail BloodhoundError.Config("Target path or URI is empty") }
+    if trimmed == ":memory:" {
+        return ConnectionSpec { kind: .Sqlite, name: ":memory:", target: ":memory:" }
+    }
+    let sep: u64 = store_uri_scheme_sep(trimmed)
+    if sep < trimmed.len() {
+        let scheme: str = ""
+        scheme.push(trimmed[0u64..sep])
+        if std.text.eq_ignore_ascii_case(scheme, "postgres") || std.text.eq_ignore_ascii_case(scheme, "postgresql") {
+            return store_parse_postgres_target(trimmed)?
+        }
+        if std.text.eq_ignore_ascii_case(scheme, "sqlite") {
+            return store_parse_sqlite_target(trimmed, sep + 3u64)?
+        }
+        fail BloodhoundError.Config("Unsupported connection scheme")
+    }
+    let lower: str = std.text.lower(trimmed)
+    if lower.ends_with(".db") || lower.ends_with(".sqlite") || lower.ends_with(".sqlite3") {
+        return ConnectionSpec { kind: .Sqlite, name: trimmed.clone(), target: trimmed.clone(), read_only: false }
+    }
+    if lower.ends_with(".parquet") { return store_file_target(.Parquet, trimmed) }
+    if lower.ends_with(".csv") { return store_file_target(.Csv, trimmed) }
+    if lower.ends_with(".tsv") { return store_file_target(.Tsv, trimmed) }
+    fail BloodhoundError.Config("Unsupported file type; expected .db, .sqlite, .sqlite3, .parquet, .csv, .tsv, or postgres:// URI")
+}
+
+pub fn redact_uri(uri: str) -> str {
+    let n: u64 = uri.len()
+    if n == 0u64 { return "" }
+    let sep: u64 = store_uri_scheme_sep(uri)
+    if sep >= n { return uri.clone() }
+    let auth_start: u64 = sep + 3u64
+    let auth_end: u64 = store_authority_end(uri, auth_start)
+    let last_at: u64 = store_last_at_before(uri, auth_start, auth_end)
+    if last_at >= n { return uri.clone() }
+    let colon: u64 = std.text.find_from(uri, ":", auth_start) ?? n
+    if colon >= last_at { return uri.clone() }
+    let out: str = ""
+    out.push(uri[0u64..(colon + 1u64)])
+    out.push("<REDACTED>")
+    out.push(uri[last_at..n])
+    out
+}
+
+pub fn display_connection(spec: ConnectionSpec) -> str {
+    let label: str = if (spec.kind is .Postgres) && spec.host.len() > 0u64 {
+        let base: str = ""
+        if spec.user.len() > 0u64 {
+            base.push(spec.user)
+            base.push("@")
+        }
+        base.push(spec.host)
+        base.push(":")
+        std.text.push_u64(mut base, spec.port.to_u64())
+        if spec.database.len() > 0u64 {
+            base.push("/")
+            base.push(spec.database)
+        }
+        let safe_name: str = redact_uri(spec.name)
+        if safe_name.len() > 0u64 && safe_name != base {
+            "${safe_name} (${base})"
+        } else {
+            base
+        }
+    } else {
+        let safe_name: str = redact_uri(spec.name)
+        if safe_name.len() > 0u64 { safe_name } else { redact_uri(spec.target) }
+    }
+    store_scrub_password(label, spec.password)
+}
+
+pub fn default_store_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODHOUND_CONFIG") {
+        .Some(p) => if p.len() > 0u64 { return p },
+        .None => (),
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => if home.len() > 0u64 {
+            return std.path.join(home, ".config/bloodhound/store.json")
+        },
+        .None => (),
+    }
+    ".bloodhound-store.json"
+}
+
+pub fn ProfileStore.empty(path: str) -> ProfileStore {
+    ProfileStore { path: path.clone(), data: StoreData { profiles: [], history: [] } }
+}
+
+pub fn ProfileStore.load(path: str) -> ProfileStore needs { std.sys.Fs } fails { BloodhoundError } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail BloodhoundError.Io("Cannot check store file: ${path}")
+    }
+    if !exists { return ProfileStore.empty(path) }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail BloodhoundError.Io("Cannot read store file: ${path}"),
+        std.Malformed { .. } => fail BloodhoundError.Format("Store file is not valid UTF-8"),
+    }
+    let data: StoreData = try {
+        std.json.decode<StoreData>(text)?
+    } catch {
+        std.json.Bad { .. } => fail BloodhoundError.Format("Store file is not valid JSON"),
+    }
+    ProfileStore { path: path.clone(), data: data }
+}
+
+pub fn ProfileStore.save(store: ProfileStore) needs { std.sys.Fs } fails { BloodhoundError } {
+    let parent: Option<str> = try {
+        .Some(std.path.parent(store.path)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    match parent {
+        .Some(dir) => {
+            if dir.len() > 0u64 && dir != "." {
+                try {
+                    std.sys.Fs.make_dir_all(dir)?
+                } catch {
+                    std.sys.IoError { .. } => fail BloodhoundError.Io("Cannot create store directory: ${dir}")
+                }
+            }
+        },
+        .None => (),
+    }
+    let data: StoreData = store.data.clone()
+    let i: u64 = 0u64
+    while i < data.history.len() {
+        let cleaned: str = redact_uri(data.history[i].target_display)
+        data.history[i].target_display = cleaned
+        i += 1u64
+    }
+    let json: str = std.json.encode_pretty<StoreData>(data)
+    try {
+        std.sys.write_text(store.path, json)?
+    } catch {
+        std.sys.IoError { .. } => fail BloodhoundError.Io("Cannot write store file: ${store.path}")
+    }
+}
+
+pub fn ProfileStore.upsert_profile(mut store: ProfileStore, name: str, spec: ConnectionSpec) {
+    let i: u64 = 0u64
+    while i < store.data.profiles.len() {
+        if store.data.profiles[i].name == name {
+            store.data.profiles[i] = SavedProfile { name: name.clone(), spec: spec.clone() }
+            return
+        }
+        i += 1u64
+    }
+    store.data.profiles.push(SavedProfile { name: name.clone(), spec: spec.clone() })
+}
+
+pub fn ProfileStore.remove_profile(mut store: ProfileStore, name: str) -> bool {
+    let idx: Option<u64> = store.data.profiles.find_index { p => p.name == name }
+    match idx {
+        .Some(i) => {
+            let removed: bool = try {
+                let _ = store.data.profiles.remove(i)?
+                true
+            } catch {
+                std.NotFound { .. } => false
+            }
+            removed
+        },
+        .None => false,
+    }
+}
+
+pub fn ProfileStore.record_history(mut store: ProfileStore, spec: ConnectionSpec, sql: str, elapsed_ms: u64, row_count: u64) {
+    let trimmed: str = std.text.trim(sql)
+    if trimmed.len() == 0u64 { return }
+    let target_display: str = display_connection(spec)
+    if store.data.history.len() > 0u64 {
+        let latest = store.data.history[0]
+        if latest.target_display == target_display && latest.sql == trimmed {
+            store.data.history[0].elapsed_ms = elapsed_ms
+            store.data.history[0].row_count = row_count
+            return
+        }
+    }
+    let entry: HistoryEntry = HistoryEntry {
+        target_display: move target_display,
+        sql: move trimmed,
+        elapsed_ms: elapsed_ms,
+        row_count: row_count,
+    }
+    let inserted: bool = try {
+        let _ = store.data.history.insert(0u64, move entry)?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+    if !inserted { return }
+    if store.data.history.len() > 100u64 {
+        store.data.history.truncate(100u64)
+    }
+}
+
+pub fn ProfileStore.clear_history(mut store: ProfileStore) {
+    store.data.history.clear()
+}
+
+priv fn store_parse_postgres_target(trimmed: str) -> ConnectionSpec fails { BloodhoundError } {
+    let cfg: pg.Config = try {
+        pg.Config.from_url(trimmed)?
+    } catch {
+        e => fail BloodhoundError.Config(store_redact_pg_error(e, trimmed))
+    }
+    ConnectionSpec {
+        kind: .Postgres,
+        name: store_default_profile_name(cfg),
+        target: trimmed.clone(),
+        host: cfg.host.clone(),
+        port: cfg.port,
+        user: cfg.user.clone(),
+        password: cfg.password.clone(),
+        database: cfg.database.clone(),
+        read_only: false,
+    }
+}
+
+priv fn store_parse_sqlite_target(trimmed: str, rest_start: u64) -> ConnectionSpec fails { BloodhoundError } {
+    let rest: str = ""
+    rest.push(trimmed[rest_start..])
+    let qmark: u64 = std.text.find_from(rest, "?", 0u64) ?? rest.len()
+    let path: str = ""
+    path.push(rest[0u64..qmark])
+    let query: str = ""
+    if qmark < rest.len() { query.push(rest[(qmark + 1u64)..rest.len()]) }
+    if path.len() == 0u64 { fail BloodhoundError.Config("SQLite target path is empty") }
+    let read_only: bool = store_sqlite_query_read_only(query)
+    ConnectionSpec { kind: .Sqlite, name: path.clone(), target: path.clone(), read_only: read_only }
+}
+
+priv fn store_sqlite_query_read_only(query: str) -> bool {
+    let n: u64 = query.len()
+    let pos: u64 = 0u64
+    let out: bool = false
+    while pos < n {
+        let amp: u64 = std.text.find_from(query, "&", pos) ?? n
+        if amp > pos {
+            let eq: u64 = std.text.find_from(query, "=", pos) ?? n
+            let key_end: u64 = if eq < amp { eq } else { amp }
+            let key: str = ""
+            key.push(query[pos..key_end])
+            let val: str = ""
+            if eq < amp { val.push(query[(eq + 1u64)..amp]) }
+            if std.text.eq_ignore_ascii_case(key, "mode") && std.text.eq_ignore_ascii_case(val, "ro") {
+                out = true
+            }
+            if std.text.eq_ignore_ascii_case(key, "read_only") && (std.text.eq_ignore_ascii_case(val, "true") || val == "1") {
+                out = true
+            }
+        }
+        pos = amp + 1u64
+    }
+    out
+}
+
+priv fn store_file_target(kind: SourceKind, path: str) -> ConnectionSpec {
+    ConnectionSpec { kind: kind, name: path.clone(), target: path.clone(), read_only: true }
+}
+
+priv fn store_default_profile_name(cfg: pg.Config) -> str {
+    if cfg.database.len() > 0u64 { return cfg.database.clone() }
+    if cfg.host.len() > 0u64 { return cfg.host.clone() }
+    "PostgreSQL"
+}
+
+priv fn store_redact_pg_error(e: pg.Error, raw_url: str) -> str {
+    let out: str = match e {
+        .Config(m) => m.clone(),
+        .Io(m) => m.clone(),
+        .Protocol(m) => m.clone(),
+        .Auth(m) => m.clone(),
+        .Tls(m) => m.clone(),
+        .Codec(m) => m.clone(),
+        .Unsupported(m) => m.clone(),
+        .Server(se) => se.message.clone(),
+        .Closed => "Connection closed",
+    }
+    let secrets: Vec<str> = store_uri_password_secrets(raw_url)
+    for secret in secrets {
+        if secret.len() > 0u64 {
+            out = out.replace(secret, "<REDACTED>")
+        }
+    }
+    if out.len() == 0u64 { "Invalid PostgreSQL connection URI" } else { out }
+}
+
+priv fn store_uri_password_secrets(uri: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = uri.len()
+    let sep: u64 = store_uri_scheme_sep(uri)
+    if sep >= n { return out }
+    let auth_start: u64 = sep + 3u64
+    let auth_end: u64 = store_authority_end(uri, auth_start)
+    let last_at: u64 = store_last_at_before(uri, auth_start, auth_end)
+    if last_at >= n { return out }
+    let colon: u64 = std.text.find_from(uri, ":", auth_start) ?? n
+    if colon >= last_at { return out }
+    if colon + 1u64 >= last_at { return out }
+    let raw_pw: str = ""
+    raw_pw.push(uri[(colon + 1u64)..last_at])
+    out.push(raw_pw.clone())
+    let decoded: str = ""
+    let decoded_ok: bool = try {
+        std.enc.push_percent_decode(mut decoded, raw_pw)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if decoded_ok && decoded.len() > 0u64 && decoded != raw_pw { out.push(decoded) }
+    out
+}
+
+priv fn store_scrub_password(text: str, password: str) -> str {
+    if password.len() == 0u64 { return text.clone() }
+    text.replace(password, "<REDACTED>")
+}
+
+priv fn store_uri_scheme_sep(uri: str) -> u64 {
+    let n: u64 = uri.len()
+    std.text.find_from(uri, "://", 0u64) ?? n
+}
+
+priv fn store_authority_end(uri: str, auth_start: u64) -> u64 {
+    let n: u64 = uri.len()
+    let slash: u64 = std.text.find_from(uri, "/", auth_start) ?? n
+    let query: u64 = std.text.find_from(uri, "?", auth_start) ?? n
+    let frag: u64 = std.text.find_from(uri, "#", auth_start) ?? n
+    std.num.min<u64>(std.num.min<u64>(slash, query), frag)
+}
+
+priv fn store_last_at_before(uri: str, start: u64, end: u64) -> u64 {
+    let n: u64 = uri.len()
+    let last: u64 = n
+    let pos: u64 = start
+    while pos < end {
+        let hit: u64 = std.text.find_from(uri, "@", pos) ?? n
+        if hit >= end { break }
+        last = hit
+        pos = hit + 1u64
+    }
+    last
+}
