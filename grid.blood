@@ -1,0 +1,626 @@
+namespace bloodhound
+
+@derive(Eq, Show)
+pub enum GridEvent {
+    SortColumn { col_name: str },
+    SelectCell { row: u64, col: u64 },
+    MoveRow { delta: i64 },
+    MoveCol { delta: i64 },
+    CloseInspector,
+    NextPage,
+    PrevPage,
+}
+
+pub struct GridState {
+    pub vlist: ui.VList,
+    pub selected_row: Option<u64> = .None,
+    pub selected_col: u64 = 0u64,
+    pub inspector_open: bool = false,
+    pub viewport_h: f32 = 400.0,
+}
+
+pub fn GridState.new(row_count: u64, viewport_h: f32) -> GridState {
+    GridState { vlist: build_vlist(row_count, viewport_h), viewport_h }
+}
+
+pub fn GridState.sync_result(mut g: GridState, result: QueryResult) {
+    let rows: u64 = result.row_count()
+    let cols: u64 = result.col_count()
+    g.vlist = build_vlist(rows, g.viewport_h)
+    if rows == 0u64 || cols == 0u64 {
+        g.selected_row = .None
+        g.selected_col = 0u64
+        g.inspector_open = false
+        return
+    }
+    let row_opt: Option<u64> = match g.selected_row {
+        .Some(r) => if r >= rows { .Some(rows - 1u64) } else { .Some(r) },
+        .None => .None,
+    }
+    g.selected_row = row_opt
+    if g.selected_col >= cols { g.selected_col = cols - 1u64 }
+    if g.selected_row is .None { g.inspector_open = false }
+}
+
+pub fn GridState.select_cell(mut g: GridState, result: QueryResult, row: u64, col: u64) {
+    if row < result.row_count() && col < result.col_count() {
+        g.selected_row = .Some(row)
+        g.selected_col = col
+        g.inspector_open = true
+    }
+}
+
+pub fn GridState.move_selection(mut g: GridState, result: QueryResult, row_delta: i64, col_delta: i64) {
+    let rows: u64 = result.row_count()
+    let cols: u64 = result.col_count()
+    if rows == 0u64 || cols == 0u64 { return }
+    let new_row: u64 = match g.selected_row {
+        .Some(r) => clamp_step(if r >= rows { rows - 1u64 } else { r }, row_delta, rows - 1u64),
+        .None => 0u64,
+    }
+    let new_col: u64 = if g.selected_row is .None {
+        0u64
+    } else {
+        clamp_step(g.selected_col, col_delta, cols - 1u64)
+    }
+    g.selected_row = .Some(new_row)
+    g.selected_col = new_col
+    let row_units: i64 = ui.engine.units(ROW_HEIGHT_PT)
+    let view_units: i64 = ui.engine.units(g.viewport_h)
+    let off: i64 = g.vlist.offset()
+    let top: i64 = std.i64.saturating_mul(new_row.to_i64(), row_units)
+    let bottom: i64 = std.i64.saturating_add(top, row_units)
+    if top < off {
+        let _ = g.vlist.scroll_to(top)
+    } else if bottom > std.i64.saturating_add(off, view_units) {
+        let _ = g.vlist.scroll_to(std.i64.saturating_sub(bottom, view_units))
+    }
+}
+
+pub fn GridState.close_inspector(mut g: GridState) {
+    g.inspector_open = false
+}
+
+pub fn GridState.inspected_cell(g: GridState, result: QueryResult) -> Option<view CellVal> {
+    if !g.inspector_open { return .None }
+    let .Some(r) = g.selected_row else { return .None }
+    if r >= result.rows.len() || g.selected_col >= result.columns.len() { return .None }
+    result.rows[r].cells.get_view(g.selected_col)
+}
+
+pub fn draw_grid<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    result: QueryResult,
+    page: PageSpec,
+    grid: GridState,
+    palette: Palette,
+    map_event: fn(move GridEvent) -> Msg,
+) {
+    v.col(key, ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: v.style(ui.Style { bg: .Some(palette.bg), color: .Some(palette.text) })
+    }, |mut v| {
+        if result.columns.is_empty() {
+            draw_empty_status(mut v, result, palette)
+        } else {
+            draw_grid_body(mut v, result, page, grid, palette, map_event)
+        }
+        draw_footer(mut v, result, page, palette, map_event)
+        draw_shortcuts(mut v, result, grid, map_event)
+    })
+}
+
+priv const GUTTER_WIDTH_PT: f32 = 52.0
+
+priv fn build_vlist(row_count: u64, viewport_h: f32) -> ui.VList {
+    let row_units: i64 = ui.engine.units(ROW_HEIGHT_PT)
+    let heights: Vec<i64> = Vec.filled(row_count, row_units)
+    let heads: Vec<bool> = Vec.filled(row_count, false)
+    let grown: u64 = std.u64.saturating_add(row_count, 4u64)
+    let cap: u64 = std.num.min<u64>(grown, std.u64.MAX - 1u64)
+    ui.VList.from(cap, 0u64, heights, heads, viewport_h, 0.0)
+}
+
+priv fn clamp_step(cur: u64, delta: i64, max: u64) -> u64 {
+    let base: u64 = if cur > max { max } else { cur }
+    if delta < 0i64 {
+        let back: u64 = std.i64.unsigned_abs(delta)
+        if back >= base { 0u64 } else { base - back }
+    } else if delta > 0i64 {
+        let fwd: u64 = delta.to_u64()
+        let room: u64 = max - base
+        if fwd >= room { max } else { base + fwd }
+    } else {
+        base
+    }
+}
+
+priv fn is_selected_row(g: GridState, r: u64) -> bool {
+    match g.selected_row {
+        .Some(sel) => sel == r,
+        .None => false,
+    }
+}
+
+priv fn is_sorted_by(page: PageSpec, name: str) -> bool {
+    match page.order_by {
+        .Some(n) => n == name,
+        .None => false,
+    }
+}
+
+priv fn draw_empty_status<Msg: std.Clone>(mut v: ui.View<Msg>, result: QueryResult, palette: Palette) {
+    let heading: str = if result.status_text.len() > 0u64 {
+        result.status_text.clone()
+    } else if result.rows_affected > 0u64 {
+        "Rows affected: ${result.rows_affected}"
+    } else {
+        "No query results yet"
+    }
+    v.col("empty_status", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }, |mut v| {
+        v.text_box("empty_title", heading, .Hug, .Hug, v.style(ui.Style {
+            color: .Some(palette.text),
+            font: ui_font(15.0, ui.FACE_MEDIUM)
+        }))
+        v.text_box("empty_meta", "${result.elapsed_ms} ms", .Hug, .Hug, v.style(ui.Style {
+            color: .Some(palette.text_muted),
+            font: tabular_font(12.0)
+        }))
+    })
+}
+
+priv fn draw_grid_body<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    result: QueryResult,
+    page: PageSpec,
+    grid: GridState,
+    palette: Palette,
+    map_event: fn(move GridEvent) -> Msg,
+) {
+    v.row("body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        draw_table(mut v, result, page, grid, palette, map_event)
+        if grid.inspector_open {
+            draw_inspector(mut v, result, grid, palette, map_event)
+        }
+    })
+}
+
+priv fn draw_table<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    result: QueryResult,
+    page: PageSpec,
+    grid: GridState,
+    palette: Palette,
+    map_event: fn(move GridEvent) -> Msg,
+) {
+    v.col("table", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        draw_header(mut v, result, page, palette, map_event)
+        let at: ui.ListAt = grid.vlist.shown()
+        v.list("rows", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            style: v.style(ui.Style { bg: .Some(palette.row_bg), clip_children: true })
+        }, at, |mut v| {
+            let row_st = v.style(ui.Style { bg: .Some(palette.row_bg), clip_children: true })
+            let row_alt_st = v.style(ui.Style { bg: .Some(palette.row_alt_bg), clip_children: true })
+            let row_sel_st = v.style(ui.Style { bg: .Some(palette.row_selected_bg), clip_children: true })
+            let cell_st = v.style(ui.Style {
+                bg: .None,
+                hover_bg: .Some(palette.row_hover_bg),
+                clip_children: true,
+                pad: ui.Insets.xy(8.0, 0.0)
+            })
+            let cell_sel_st = v.style(ui.Style {
+                bg: .Some(palette.accent_soft),
+                border_w: 1.0,
+                border: .Some(palette.accent),
+                clip_children: true,
+                pad: ui.Insets.xy(8.0, 0.0)
+            })
+            let gutter_st = v.style(ui.Style {
+                color: .Some(palette.text_subtle),
+                font: ui.Font.aligned(11.5, ui.FACE_TABULAR_MONO, ui.TextAlign.Right),
+                pad: ui.Insets.xy(10.0, 0.0)
+            })
+            let c_null: CellVal = .Null
+            let c_bool: CellVal = .Bool(true)
+            let c_num: CellVal = .Int(0i64)
+            let c_text: CellVal = .Text("")
+            let c_json: CellVal = .Json("")
+            let empty_bytes: Vec<u8> = []
+            let c_blob: CellVal = .Blob(empty_bytes)
+            let null_pill = palette.cell_pill(c_null)
+            let bool_pill = palette.cell_pill(c_bool)
+            let num_pill = palette.cell_pill(c_num)
+            let text_pill = palette.cell_pill(c_text)
+            let json_pill = palette.cell_pill(c_json)
+            let blob_pill = palette.cell_pill(c_blob)
+            let null_st = v.style(ui.Style {
+                bg: .Some(null_pill.bg),
+                color: .Some(null_pill.fg),
+                pad: ui.Insets.xy(6.0, 2.0),
+                radius: 4.0,
+                font: mono_font(11.5)
+            })
+            let bool_st = v.style(ui.Style {
+                bg: .Some(bool_pill.bg),
+                color: .Some(bool_pill.fg),
+                pad: ui.Insets.xy(6.0, 2.0),
+                radius: 4.0,
+                font: mono_font(11.5)
+            })
+            let json_st = v.style(ui.Style {
+                bg: .Some(json_pill.bg),
+                color: .Some(json_pill.fg),
+                pad: ui.Insets.xy(6.0, 2.0),
+                radius: 4.0,
+                font: mono_font(11.5)
+            })
+            let blob_st = v.style(ui.Style {
+                bg: .Some(blob_pill.bg),
+                color: .Some(blob_pill.fg),
+                pad: ui.Insets.xy(6.0, 2.0),
+                radius: 4.0,
+                font: mono_font(11.5)
+            })
+            let num_st = v.style(ui.Style {
+                color: .Some(num_pill.fg),
+                font: ui.Font.aligned(12.5, ui.FACE_TABULAR_MONO, ui.TextAlign.Right)
+            })
+            let txt_st = v.style(ui.Style {
+                color: .Some(text_pill.fg),
+                font: ui_font(12.5, ui.FACE_REGULAR)
+            })
+            for r in at.first..at.end {
+                if r >= result.rows.len() { break }
+                let .Some(row) = result.rows.get_view(r) else { break }
+                let is_sel: bool = is_selected_row(grid, r)
+                let rs: ui.StyleId = if is_sel { row_sel_st } else if r % 2u64 == 0u64 { row_st } else { row_alt_st }
+                let row_num: u64 = std.u64.saturating_add(std.u64.saturating_add(page.offset, r), 1u64)
+                v.row_ix(r, ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: ROW_HEIGHT_PT },
+                    align: .Center,
+                    style: rs
+                }, |mut v| {
+                    v.text_box("gutter", "${row_num}", .Fixed { pt: GUTTER_WIDTH_PT }, .Hug, gutter_st)
+                    for c in 0..result.columns.len() {
+                        let .Some(cell) = row.cells.get_view(c) else { continue }
+                        let cell_sel: bool = is_sel && grid.selected_col == c
+                        let cs: ui.StyleId = if cell_sel { cell_sel_st } else { cell_st }
+                        v.row_ix(c, ui.Box {
+                            w: .Fill,
+                            h: .Fixed { pt: ROW_HEIGHT_PT },
+                            align: .Center,
+                            style: cs
+                        }, |mut v| {
+                            v.on_click(map_event(GridEvent.SelectCell { row: r, col: c }))
+                            draw_cell_value(mut v, cell, num_st, txt_st, null_st, bool_st, json_st, blob_st)
+                        })
+                    }
+                })
+            }
+        })
+    })
+}
+
+priv fn draw_header<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    result: QueryResult,
+    page: PageSpec,
+    palette: Palette,
+    map_event: fn(move GridEvent) -> Msg,
+) {
+    v.row("header", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: HEADER_HEIGHT_PT },
+        align: .Center,
+        style: v.style(ui.Style {
+            bg: .Some(palette.header_bg),
+            border_w: 1.0,
+            border: .Some(palette.border)
+        })
+    }, |mut v| {
+        let name_st = v.style(ui.Style {
+            color: .Some(palette.text),
+            font: ui_font(12.5, ui.FACE_SEMIBOLD)
+        })
+        let type_st = v.style(ui.Style {
+            color: .Some(palette.text_muted),
+            font: tabular_font(11.0)
+        })
+        let gutter_st = v.style(ui.Style {
+            color: .Some(palette.text_subtle),
+            font: ui.Font.aligned(11.5, ui.FACE_TABULAR_MONO, ui.TextAlign.Right),
+            pad: ui.Insets.xy(10.0, 0.0)
+        })
+        v.text_box("gutter_head", "#", .Fixed { pt: GUTTER_WIDTH_PT }, .Hug, gutter_st)
+        for c in 0..result.columns.len() {
+            let .Some(col) = result.columns.get_view(c) else { break }
+            let col_name: str = col.name.clone()
+            let arrow: str = if is_sorted_by(page, col_name) {
+                match page.order_dir {
+                    .Asc => " ▲",
+                    .Desc => " ▼",
+                }
+            } else {
+                ""
+            }
+            let title: str = "${col_name}${arrow}"
+            let type_raw: str = if col.data_type.len() == 0u64 {
+                ""
+            } else {
+                std.text.upper(col.data_type.clone())
+            }
+            let type_label: str = type_raw
+            if type_label.len() == 0u64 { type_label.push("ANY") }
+            if col.is_primary_key { type_label.push(" · PK") }
+            v.row_ix(c, ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: HEADER_HEIGHT_PT },
+                align: .Center,
+                gap: 6.0,
+                style: v.style(ui.Style {
+                    hover_bg: .Some(palette.row_hover_bg),
+                    clip_children: true,
+                    pad: ui.Insets.xy(8.0, 0.0)
+                })
+            }, |mut v| {
+                v.on_click(map_event(GridEvent.SortColumn { col_name: col_name.clone() }))
+                v.text_box("col_name", title, .Hug, .Hug, name_st)
+                v.text_box("col_type", type_label, .Hug, .Hug, type_st)
+            })
+        }
+    })
+}
+
+priv fn draw_cell_value<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    cell: view CellVal,
+    num_st: ui.StyleId,
+    txt_st: ui.StyleId,
+    null_st: ui.StyleId,
+    bool_st: ui.StyleId,
+    json_st: ui.StyleId,
+    blob_st: ui.StyleId,
+) {
+    match cell {
+        .Null => v.text("val", "NULL", null_st),
+        .Bool(b) => v.text("val", if b { "true" } else { "false" }, bool_st),
+        .Int(_) | .Float(_) => v.text_box("val", cell.display_text(), .Fill, .Hug, num_st),
+        .Text(s) => v.text_box("val", preview_text(s), .Fill, .Hug, txt_st),
+        .Json(s) => v.text("val", preview_text(s), json_st),
+        .Blob(bytes) => v.text("val", blob_preview(bytes), blob_st),
+    }
+}
+
+priv fn blob_preview(bytes: view Vec<u8>) -> str {
+    if bytes.len() == 0u64 { return "<0 bytes>" }
+    let n: u64 = std.num.min<u64>(bytes.len(), 16u64)
+    let out: str = "0x"
+    std.enc.push_hex(mut out, bytes.view_of(), n)
+    if bytes.len() > 16u64 { out.push("...") }
+    out
+}
+
+priv fn preview_text(raw: str) -> str {
+    let n: u64 = raw.len()
+    let nl: u64 = std.text.find_from(raw, "\n", 0u64) ?? n
+    let limit: u64 = std.num.min<u64>(nl, 64u64)
+    let cut: u64 = std.text.floor_char_boundary(raw, limit)
+    let bs: [u8] = raw
+    let end: u64 = if cut > 0u64 && bs[cut - 1u64] == 13u8 { cut - 1u64 } else { cut }
+    let out: str = ""
+    out.push(raw[0u64..end])
+    if cut < n { out.push("...") }
+    out
+}
+
+priv fn draw_inspector<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    result: QueryResult,
+    grid: GridState,
+    palette: Palette,
+    map_event: fn(move GridEvent) -> Msg,
+) {
+    let .Some(cell) = grid.inspected_cell(result) else { return }
+    let .Some(row_ix) = grid.selected_row else { return }
+    let col_ix: u64 = grid.selected_col
+    let .Some(col) = result.columns.get_view(col_ix) else { return }
+    let col_name: str = col.name.clone()
+    let type_tag: str = cell.type_tag()
+    let meta: str = ""
+    if col.nullable { meta.push("nullable") } else { meta.push("not null") }
+    if col.is_primary_key { meta.push(" · PK") }
+    let coords: str = "Row ${std.u64.saturating_add(row_ix, 1u64)}, column ${std.u64.saturating_add(col_ix, 1u64)}"
+    let len_text: str = cell_len_text(cell)
+    let value_text: str = full_cell_text(cell)
+    v.col("inspector", ui.Box {
+        w: .Fixed { pt: INSPECTOR_WIDTH_PT },
+        h: .Fill,
+        gap: 10.0,
+        pad: ui.Insets.all(12.0),
+        style: v.style(ui.Style {
+            bg: .Some(palette.inspector_bg),
+            border_w: 1.0,
+            border: .Some(palette.border)
+        })
+    }, |mut v| {
+        v.row("inspector_header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            v.col("inspector_title", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.text_box("inspector_col_name", col_name, .Fill, .Hug, v.style(ui.Style {
+                    color: .Some(palette.text),
+                    font: ui_font(14.0, ui.FACE_SEMIBOLD)
+                }))
+                v.text_box("inspector_col_meta", meta, .Fill, .Hug, v.style(ui.Style {
+                    color: .Some(palette.text_muted),
+                    font: tabular_font(11.0)
+                }))
+            })
+            let pill = palette.cell_pill(cell)
+            v.text_box("inspector_type_pill", type_tag, .Hug, .Hug, v.style(ui.Style {
+                bg: .Some(pill.bg),
+                color: .Some(pill.fg),
+                pad: ui.Insets.xy(6.0, 2.0),
+                radius: 4.0,
+                font: mono_font(11.0)
+            }))
+            v.button_styled("close_inspector", "Close", v.style(ui.Style {
+                bg: .Some(palette.panel_bg),
+                hover_bg: .Some(palette.row_hover_bg),
+                color: .Some(palette.text),
+                border_w: 1.0,
+                border: .Some(palette.border),
+                pad: ui.Insets.xy(10.0, 4.0),
+                radius: 6.0,
+                font: ui_font(12.0, ui.FACE_MEDIUM)
+            }), map_event(GridEvent.CloseInspector))
+        })
+        v.scroll("detail", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
+            v.text_box("inspector_coords", coords, .Fill, .Hug, v.style(ui.Style {
+                color: .Some(palette.text_muted),
+                font: ui_font(12.0, ui.FACE_REGULAR)
+            }))
+            v.text_box("inspector_len", len_text, .Fill, .Hug, v.style(ui.Style {
+                color: .Some(palette.text_subtle),
+                font: tabular_font(11.5)
+            }))
+            v.rect("inspector_rule", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: 1.0 },
+                style: v.style(ui.Style { bg: .Some(palette.border) })
+            })
+            v.text_box("inspector_value", value_text, .Fill, .Hug, v.style(ui.Style {
+                color: .Some(palette.text),
+                font: mono_font(12.0)
+            }))
+        })
+    })
+}
+
+priv fn draw_footer<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    result: QueryResult,
+    page: PageSpec,
+    palette: Palette,
+    map_event: fn(move GridEvent) -> Msg,
+) {
+    let shown_rows: u64 = result.rows.len()
+    let range_text: str = if shown_rows == 0u64 {
+        "0 rows"
+    } else {
+        let start: u64 = std.u64.saturating_add(page.offset, 1u64)
+        let end: u64 = std.u64.saturating_add(page.offset, shown_rows)
+        match result.total_rows {
+            .Some(total) => "Rows ${start}-${end} of ${total}",
+            .None => "Rows ${start}-${end}",
+        }
+    }
+    v.row("footer", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 32.0 },
+        align: .Center,
+        gap: 10.0,
+        style: v.style(ui.Style {
+            bg: .Some(palette.toolbar_bg),
+            border_w: 1.0,
+            border: .Some(palette.border),
+            pad: ui.Insets.xy(12.0, 0.0)
+        })
+    }, |mut v| {
+        v.text_box("footer_status", range_text, .Fill, .Hug, v.style(ui.Style {
+            color: .Some(palette.text_muted),
+            font: ui_font(12.0, ui.FACE_REGULAR)
+        }))
+        v.text_box("footer_elapsed", "${result.elapsed_ms} ms", .Hug, .Hug, v.style(ui.Style {
+            color: .Some(palette.text_subtle),
+            font: tabular_font(12.0)
+        }))
+        let btn_st = v.style(ui.Style {
+            bg: .Some(palette.panel_bg),
+            hover_bg: .Some(palette.row_hover_bg),
+            color: .Some(palette.text),
+            border_w: 1.0,
+            border: .Some(palette.border),
+            pad: ui.Insets.xy(10.0, 4.0),
+            radius: 6.0,
+            font: ui_font(12.0, ui.FACE_MEDIUM)
+        })
+        v.button_styled("prev_page", "Prev", btn_st, map_event(GridEvent.PrevPage))
+        v.button_styled("next_page", "Next", btn_st, map_event(GridEvent.NextPage))
+    })
+}
+
+priv fn draw_shortcuts<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    result: QueryResult,
+    grid: GridState,
+    map_event: fn(move GridEvent) -> Msg,
+) {
+    if grid.inspector_open {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, map_event(GridEvent.CloseInspector))
+    }
+    if result.row_count() > 0u64 && result.col_count() > 0u64 {
+        let opt_mods = ui.Mods { opt: true }
+        v.key(ui.KeyIn.Up, opt_mods, map_event(GridEvent.MoveRow { delta: -1i64 }))
+        v.key(ui.KeyIn.Down, opt_mods, map_event(GridEvent.MoveRow { delta: 1i64 }))
+        v.key(ui.KeyIn.Left, opt_mods, map_event(GridEvent.MoveCol { delta: -1i64 }))
+        v.key(ui.KeyIn.Right, opt_mods, map_event(GridEvent.MoveCol { delta: 1i64 }))
+        let cmd_mods = ui.Mods { cmd: true }
+        v.key(ui.KeyIn.Char { ch: 91u32 }, cmd_mods, map_event(GridEvent.PrevPage))
+        v.key(ui.KeyIn.Char { ch: 93u32 }, cmd_mods, map_event(GridEvent.NextPage))
+    }
+}
+
+priv fn full_cell_text(cell: view CellVal) -> str {
+    match cell {
+        .Null => "NULL",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(_) | .Float(_) => cell.display_text(),
+        .Text(s) => s.clone(),
+        .Json(s) => pretty_json(s),
+        .Blob(bytes) => blob_full(bytes),
+    }
+}
+
+priv fn blob_full(bytes: view Vec<u8>) -> str {
+    if bytes.len() == 0u64 { return "<0 bytes>" }
+    let n: u64 = std.num.min<u64>(bytes.len(), 2048u64)
+    let out: str = "0x"
+    std.enc.push_hex(mut out, bytes.view_of(), n)
+    if bytes.len() > 2048u64 { out.push("...") }
+    out
+}
+
+priv fn pretty_json(raw: str) -> str {
+    try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => raw.clone()
+    }
+}
+
+priv fn cell_len_text(cell: view CellVal) -> str {
+    match cell {
+        .Text(s) => "${char_count(s)} chars, ${s.len()} bytes",
+        .Json(s) => "${char_count(s)} chars, ${s.len()} bytes",
+        .Blob(bytes) => "${bytes.len()} bytes",
+        .Null => "NULL",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(_) | .Float(_) => {
+            let t: str = cell.display_text()
+            "${t.len()} chars, ${t.len()} bytes"
+        },
+    }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        if ui.utf8_is_lead(bs[i]) { n += 1u64 }
+    }
+    n
+}
