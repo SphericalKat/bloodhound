@@ -13,7 +13,7 @@ pub fn ThemeMode.toggle(m: ThemeMode) -> ThemeMode {
     }
 }
 
-pub fn ThemeMode.tokens_theme(m: ThemeMode) -> ui.tokens.Theme {
+priv fn tokens_theme(m: ThemeMode) -> ui.tokens.Theme {
     match m {
         .Dark => ui.tokens.Theme.Dark,
         .Light => ui.tokens.Theme.Light,
@@ -55,11 +55,18 @@ pub struct Palette {
     pub danger: ui.Color,
     pub ok: ui.Color,
     pub warn: ui.Color,
+    pub accent_text: ui.Color,
+    pub accent_hover: ui.Color,
+    pub accent_rim: ui.Color,
+    pub control_fill: ui.Color,
+    pub control_hover: ui.Color,
+    pub edge: ui.Color,
+    pub control_shadow: f32,
 }
 
-pub const ROW_HEIGHT_PT: f32 = 30.0
-pub const HEADER_HEIGHT_PT: f32 = 32.0
-pub const SIDEBAR_WIDTH_PT: f32 = 240.0
+pub const ROW_HEIGHT_PT: f32 = 36.0
+pub const HEADER_HEIGHT_PT: f32 = 36.0
+pub const SIDEBAR_WIDTH_PT: f32 = 264.0
 pub const INSPECTOR_WIDTH_PT: f32 = 320.0
 
 pub fn Palette.for_mode(mode: ThemeMode) -> Palette {
@@ -72,64 +79,76 @@ pub fn Palette.for_mode(mode: ThemeMode) -> Palette {
 pub fn Palette.dark() -> Palette {
     Palette {
         mode: .Dark,
-        bg: ui.Color.from_rgb(0x0d1117u32, 1.0),
-        panel_bg: ui.Color.from_rgb(0x161b22u32, 1.0),
-        toolbar_bg: ui.Color.from_rgb(0x1c2128u32, 1.0),
-        editor_bg: ui.Color.from_rgb(0x010409u32, 1.0),
-        header_bg: ui.Color.from_rgb(0x21262du32, 1.0),
-        row_bg: ui.Color.from_rgb(0x0d1117u32, 1.0),
-        row_alt_bg: ui.Color.from_rgb(0x11161du32, 1.0),
-        row_hover_bg: ui.Color.from_rgb(0x1c2430u32, 1.0),
-        row_selected_bg: ui.Color.from_rgb(0x1f3a5fu32, 1.0),
-        inspector_bg: ui.Color.from_rgb(0x161b22u32, 1.0),
-        border: ui.Color.from_rgb(0x30363du32, 1.0),
-        border_strong: ui.Color.from_rgb(0x484f58u32, 1.0),
-        text: ui.Color.from_rgb(0xe6edf3u32, 1.0),
-        text_muted: ui.Color.from_rgb(0x8b949eu32, 1.0),
-        text_subtle: ui.Color.from_rgb(0x6e7681u32, 1.0),
-        accent: ui.Color.from_rgb(0x58a6ffu32, 1.0),
-        accent_soft: ui.Color.from_rgb(0x3b82f6u32, 0.18),
-        danger: ui.Color.from_rgb(0xf85149u32, 1.0),
-        ok: ui.Color.from_rgb(0x3fb950u32, 1.0),
-        warn: ui.Color.from_rgb(0xd29922u32, 1.0),
+        bg: ui.Color.from_rgb(0x0c1213u32, 1.0),
+        panel_bg: ui.Color.from_rgb(0x161616u32, 1.0),
+        toolbar_bg: ui.Color.from_rgb(0x1b1b1bu32, 1.0),
+        inspector_bg: ui.Color.from_rgb(0x1b1b1bu32, 1.0),
+        editor_bg: ui.Color.from_rgb(0x202020u32, 1.0),
+        header_bg: ui.Color.from_rgb(0x262626u32, 1.0),
+        row_bg: ui.Color.from_rgb(0x161616u32, 1.0),
+        row_alt_bg: ui.Color.from_rgb(0x161616u32, 1.0),
+        row_hover_bg: ui.Color.from_rgb(0xffffffu32, 0.059),
+        row_selected_bg: ui.Color.from_rgb(0x17707au32, 0.22),
+        border: ui.Color.from_rgb(0xffffffu32, 0.07),
+        border_strong: ui.Color.from_rgb(0xffffffu32, 0.20),
+        text: ui.Color.from_rgb(0xfafafau32, 1.0),
+        text_muted: ui.Color.from_rgb(0xb4b4b0u32, 1.0),
+        text_subtle: ui.Color.from_rgb(0x8e8e8au32, 1.0),
+        accent: ui.Color.from_rgb(0x17707au32, 1.0),
+        accent_soft: ui.Color.from_rgb(0x17707au32, 0.22),
+        danger: ui.Color.from_rgb(0xf17471u32, 1.0),
+        ok: ui.Color.from_rgb(0x57c27au32, 1.0),
+        warn: ui.Color.from_rgb(0xe0a83au32, 1.0),
+        accent_text: ui.Color.from_rgb(0x488e96u32, 1.0),
+        accent_hover: ui.Color.from_rgb(0x115559u32, 1.0),
+        accent_rim: ui.Color.from_rgb(0xffffffu32, 0.40),
+        control_fill: ui.Color.from_rgb(0xffffffu32, 0.059),
+        control_hover: ui.Color.from_rgb(0xffffffu32, 0.118),
+        edge: ui.Color.from_rgb(0xffffffu32, 0.078),
+        control_shadow: 0.40,
     }
 }
 
 pub fn Palette.light() -> Palette {
     Palette {
         mode: .Light,
-        bg: ui.Color.from_rgb(0xffffffu32, 1.0),
-        panel_bg: ui.Color.from_rgb(0xf6f8fau32, 1.0),
-        toolbar_bg: ui.Color.from_rgb(0xf6f8fau32, 1.0),
-        editor_bg: ui.Color.from_rgb(0xffffffu32, 1.0),
-        header_bg: ui.Color.from_rgb(0xeaeef2u32, 1.0),
+        bg: ui.Color.from_rgb(0xeef1f0u32, 1.0),
+        panel_bg: ui.Color.from_rgb(0xffffffu32, 1.0),
+        toolbar_bg: ui.Color.from_rgb(0xf9f9f8u32, 1.0),
+        inspector_bg: ui.Color.from_rgb(0xf9f9f8u32, 1.0),
+        editor_bg: ui.Color.from_rgb(0xf1f1f0u32, 1.0),
+        header_bg: ui.Color.from_rgb(0xefefedu32, 1.0),
         row_bg: ui.Color.from_rgb(0xffffffu32, 1.0),
-        row_alt_bg: ui.Color.from_rgb(0xf6f8fau32, 1.0),
-        row_hover_bg: ui.Color.from_rgb(0xeaeef2u32, 1.0),
-        row_selected_bg: ui.Color.from_rgb(0xddf4ffu32, 1.0),
-        inspector_bg: ui.Color.from_rgb(0xf6f8fau32, 1.0),
-        border: ui.Color.from_rgb(0xd0d7deu32, 1.0),
-        border_strong: ui.Color.from_rgb(0xafb8c1u32, 1.0),
-        text: ui.Color.from_rgb(0x1f2328u32, 1.0),
-        text_muted: ui.Color.from_rgb(0x59636eu32, 1.0),
-        text_subtle: ui.Color.from_rgb(0x6e7781u32, 1.0),
-        accent: ui.Color.from_rgb(0x0969dau32, 1.0),
-        accent_soft: ui.Color.from_rgb(0x0969dau32, 0.12),
-        danger: ui.Color.from_rgb(0xcf222eu32, 1.0),
-        ok: ui.Color.from_rgb(0x1a7f37u32, 1.0),
-        warn: ui.Color.from_rgb(0x9a6700u32, 1.0),
+        row_alt_bg: ui.Color.from_rgb(0xffffffu32, 1.0),
+        row_hover_bg: ui.Color.from_rgb(0x000000u32, 0.039),
+        row_selected_bg: ui.Color.from_rgb(0x0e5a63u32, 0.10),
+        border: ui.Color.from_rgb(0x000000u32, 0.07),
+        border_strong: ui.Color.from_rgb(0x000000u32, 0.14),
+        text: ui.Color.from_rgb(0x161616u32, 1.0),
+        text_muted: ui.Color.from_rgb(0x4d4d4au32, 1.0),
+        text_subtle: ui.Color.from_rgb(0x686864u32, 1.0),
+        accent: ui.Color.from_rgb(0x0e5a63u32, 1.0),
+        accent_soft: ui.Color.from_rgb(0x0e5a63u32, 0.10),
+        danger: ui.Color.from_rgb(0xb82d35u32, 1.0),
+        ok: ui.Color.from_rgb(0x23773fu32, 1.0),
+        warn: ui.Color.from_rgb(0x8a5a00u32, 1.0),
+        accent_text: ui.Color.from_rgb(0x0e5a63u32, 1.0),
+        accent_hover: ui.Color.from_rgb(0x2b6e76u32, 1.0),
+        accent_rim: ui.Color.from_rgb(0x266a73u32, 1.0),
+        control_fill: ui.Color.from_rgb(0xffffffu32, 1.0),
+        control_hover: ui.Color.from_rgb(0xf5f5f5u32, 1.0),
+        edge: ui.Color.from_rgb(0x000000u32, 0.09),
+        control_shadow: 0.10,
     }
 }
 
 pub fn Palette.cell_pill(p: Palette, cell: CellVal) -> TypePillColors {
-    match cell {
-        .Null => pill_colors(p.mode, 0x21262du32, 0x8b949eu32, 0xeaeef2u32, 0x59636eu32),
-        .Bool(_) => pill_colors(p.mode, 0x2a1f3du32, 0xbc8cffu32, 0xefe4ffu32, 0x6e40c9u32),
-        .Int(_) | .Float(_) => pill_colors(p.mode, 0x12293au32, 0x79c0ffu32, 0xddf4ffu32, 0x0550aeu32),
-        .Text(_) => pill_colors(p.mode, 0x1c2128u32, 0xe6edf3u32, 0xf0f3f6u32, 0x1f2328u32),
-        .Json(_) => pill_colors(p.mode, 0x11302au32, 0x56d4b0u32, 0xdafbe1u32, 0x116329u32),
-        .Blob(_) => pill_colors(p.mode, 0x3a2a12u32, 0xf0b35cu32, 0xfff1c9u32, 0x7d4e00u32),
+    let fg: ui.Color = match cell {
+        .Null => p.text_subtle,
+        .Bool(_) | .Json(_) | .Blob(_) => p.text_muted,
+        .Int(_) | .Float(_) | .Text(_) => p.text,
     }
+    TypePillColors { bg: p.header_bg, fg }
 }
 
 pub fn Palette.syntax_color(p: Palette, tone: syntax.Tone) -> ui.Color {
@@ -166,10 +185,67 @@ pub fn ui_font(size_pt: f32, face: u8) -> ui.Font {
     ui.Font.sized(size_pt, face)
 }
 
-priv fn pill_colors(mode: ThemeMode, dark_bg: u32, dark_fg: u32, light_bg: u32, light_fg: u32) -> TypePillColors {
-    match mode {
-        .Dark => TypePillColors { bg: ui.Color.from_rgb(dark_bg, 1.0), fg: ui.Color.from_rgb(dark_fg, 1.0) },
-        .Light => TypePillColors { bg: ui.Color.from_rgb(light_bg, 1.0), fg: ui.Color.from_rgb(light_fg, 1.0) },
+pub fn label_style(color: ui.Color, size_pt: f32, face: u8) -> ui.Style {
+    ui.Style {
+        color: .Some(color),
+        font: ui_font(size_pt, face),
+        text_trim: .Cap,
+    }
+}
+
+pub fn Palette.secondary_button(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.control_fill),
+        hover_bg: .Some(p.control_hover),
+        color: .Some(p.text),
+        border_w: 0.5,
+        border: .Some(p.border_strong),
+        radius: 6.0,
+        pad: ui.Insets.xy(11.0, 0.0),
+        shadow_blur: 2.0,
+        shadow_dy: 1.0,
+        shadow_alpha: p.control_shadow,
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+        text_trim: .Cap,
+    }
+}
+
+pub fn Palette.primary_button(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.accent),
+        hover_bg: .Some(p.accent_hover),
+        color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)),
+        border_w: 0.5,
+        border: .Some(p.accent_rim),
+        radius: 6.0,
+        pad: ui.Insets.xy(11.0, 0.0),
+        shadow_blur: 2.0,
+        shadow_dy: 1.0,
+        shadow_alpha: p.control_shadow,
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+        text_trim: .Cap,
+    }
+}
+
+pub fn Palette.ghost_button(p: Palette) -> ui.Style {
+    ui.Style {
+        hover_bg: .Some(p.row_hover_bg),
+        color: .Some(p.text_muted),
+        radius: 6.0,
+        pad: ui.Insets.xy(8.0, 0.0),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+        text_trim: .Cap,
+    }
+}
+
+pub fn Palette.field_style(p: Palette, is_empty: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.editor_bg),
+        color: .Some(if is_empty { p.text_subtle } else { p.text }),
+        caret_ink: .Some(p.accent_text),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
     }
 }
 

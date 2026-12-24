@@ -12,12 +12,51 @@ pub fn export_json(result: QueryResult) -> str {
     let w = std.json.Writer.new()
     w.begin_array()
     let ncols: u64 = result.columns.len()
+    let max_cells: u64 = ncols
+    for row in result.rows {
+        if row.cells.len() > max_cells { max_cells = row.cells.len() }
+    }
+    let base_names: Vec<str> = Vec.with_capacity(max_cells)
+    let i: u64 = 0u64
+    while i < max_cells {
+        let name: str = if i < ncols {
+            result.columns[i].name.clone()
+        } else {
+            "column_${i + 1u64}"
+        }
+        base_names.push(move name)
+        i += 1u64
+    }
+    let key_names: Vec<str> = Vec.with_capacity(max_cells)
+    let used: Vec<str> = Vec.with_capacity(max_cells)
+    let i: u64 = 0u64
+    while i < max_cells {
+        let base: str = base_names[i].clone()
+        let name: str = if !ex_has_name(used.view_of(), base) {
+            base
+        } else {
+            let k: u64 = 2u64
+            let chosen: str = ""
+            loop {
+                let cand: str = "${base}_${k}"
+                if !ex_has_name(used.view_of(), cand) && !ex_has_name(base_names.view_of(), cand) {
+                    chosen = move cand
+                    break
+                }
+                k += 1u64
+            }
+            chosen
+        }
+        used.push(name.clone())
+        key_names.push(move name)
+        i += 1u64
+    }
     for row in result.rows {
         w.begin_object()
         let i: u64 = 0u64
         while i < row.cells.len() {
-            let name: str = if i < ncols {
-                result.columns[i].name.clone()
+            let name: str = if i < max_cells {
+                key_names[i].clone()
             } else {
                 "column_${i + 1u64}"
             }
@@ -114,6 +153,13 @@ pub fn export_result(result: QueryResult, format: ExportFormat) -> str {
         .Csv => export_csv(result),
         .Tsv => export_tsv(result),
     }
+}
+
+priv fn ex_has_name(names: [str], name: str) -> bool {
+    for n in names {
+        if n == name { return true }
+    }
+    false
 }
 
 priv fn ex_export_delimited(result: QueryResult, opts: csv.Options, delim: u8) -> str {

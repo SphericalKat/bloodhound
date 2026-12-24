@@ -8,6 +8,18 @@ pub struct SqliteSource {
 pub fn SqliteSource.open(spec: ConnectionSpec) -> SqliteSource needs { std.sys.Fs } fails { BloodhoundError } {
     if !(spec.kind is .Sqlite) { fail BloodhoundError.Config("Connection is not a SQLite database") }
     if spec.target.len() == 0u64 { fail BloodhoundError.Config("SQLite database path is empty") }
+    if is_memory_path(spec.target) {
+        let src = SqliteSource { path: spec.target.clone(), read_only: spec.read_only }
+        let db = open_sqlite_db(src)?
+        bsqlite.Database.close(move db)
+        return src
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(spec.target)?
+    } catch {
+        std.sys.IoError { .. } => fail BloodhoundError.Io("Cannot check SQLite database '${spec.target}'")
+    }
+    if !exists { fail BloodhoundError.NotFound("SQLite database '${spec.target}' was not found") }
     if spec.read_only {
         let src = SqliteSource { path: spec.target.clone(), read_only: true }
         let db = open_sqlite_db(src)?
@@ -36,7 +48,7 @@ pub fn SqliteSource.open(spec: ConnectionSpec) -> SqliteSource needs { std.sys.F
 pub fn SqliteSource.list_tables(src: SqliteSource) -> Vec<TableInfo> needs { std.sys.Fs } fails { BloodhoundError } {
     let db = open_sqlite_db(src)?
     defer bsqlite.Database.close(move db)
-    let sql: str = "SELECT type, name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND type IN ('table', 'view', 'index') ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 ELSE 2 END, name"
+    let sql: str = "SELECT type, name FROM sqlite_schema WHERE lower(substr(name, 1, 7)) <> 'sqlite_' AND type IN ('table', 'view', 'index') ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 ELSE 2 END, name"
     let rs = try { db.query(sql)? } catch { e => fail sqlite_error(e, false) }
     let out: Vec<TableInfo> = []
     for row in move rs.rows {
@@ -163,11 +175,25 @@ pub fn SqliteSource.exec_sql(src: SqliteSource, sql: str) -> QueryResult needs {
 }
 
 priv fn open_sqlite_db(src: SqliteSource) -> bsqlite.Database needs { std.sys.Fs } fails { BloodhoundError } {
-    if src.read_only {
-        try { bsqlite.Database.open(src.path)? } catch { e => fail BloodhoundError.Connection(bsqlite.error_text(e)) }
+    if is_memory_path(src.path) {
+        try { bsqlite.Database.open_memory_rw()? } catch { e => fail BloodhoundError.Connection(bsqlite.error_text(e)) }
     } else {
-        try { bsqlite.Database.open_rw_trusted(src.path)? } catch { e => fail BloodhoundError.Connection(bsqlite.error_text(e)) }
+        let exists: bool = try {
+            std.sys.Fs.exists(src.path)?
+        } catch {
+            std.sys.IoError { .. } => fail BloodhoundError.Io("Cannot check SQLite database '${src.path}'")
+        }
+        if !exists { fail BloodhoundError.NotFound("SQLite database '${src.path}' was not found") }
+        if src.read_only {
+            try { bsqlite.Database.open(src.path)? } catch { e => fail BloodhoundError.Connection(bsqlite.error_text(e)) }
+        } else {
+            try { bsqlite.Database.open_rw_trusted(src.path)? } catch { e => fail BloodhoundError.Connection(bsqlite.error_text(e)) }
+        }
     }
+}
+
+priv fn is_memory_path(path: str) -> bool {
+    path == ":memory:"
 }
 
 priv fn sqlite_error(e: bsqlite.Error, read_only: bool) -> BloodhoundError {

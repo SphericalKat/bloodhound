@@ -117,7 +117,11 @@ pub fn app_draw(s: AppState, mut v: ui.View<AppMsg>) {
     }, |mut v| {
         v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, AppMsg.RunQuery)
         draw_toolbar(mut v, s, palette)
-        v.row("main_row", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.row("main_row", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 8.0 }
+        }, |mut v| {
             draw_sidebar(mut v, s, palette)
             draw_main_content(mut v, s, palette)
         })
@@ -287,10 +291,22 @@ priv fn parse_invocation(args: [str]) -> Invocation fails { BloodhoundError } {
     let query_sql: str = ""
     let format: ExportFormat = .Table
     let read_only: bool = false
+    let literal_next: bool = false
     let i: u64 = 0u64
     while i < args.len() {
         let arg: str = args[i].clone()
-        if arg == "--help" || arg == "-h" {
+        if literal_next {
+            if target is .None {
+                target = .Some(arg)
+            } else {
+                fail BloodhoundError.Config("Unexpected argument: ${arg}")
+            }
+            literal_next = false
+            i += 1u64
+        } else if arg == "--" {
+            literal_next = true
+            i += 1u64
+        } else if arg == "--help" || arg == "-h" {
             return Invocation.Cli(CliAction.Help)
         } else if arg == "--version" || arg == "-V" {
             return Invocation.Cli(CliAction.Version)
@@ -315,6 +331,12 @@ priv fn parse_invocation(args: [str]) -> Invocation fails { BloodhoundError } {
             if i + 1u64 >= args.len() { fail BloodhoundError.Config("--format needs table, json, csv, or tsv") }
             format = parse_export_format(args[i + 1u64])?
             i += 2u64
+        } else if arg == "--headless-render" {
+            if i + 1u64 >= args.len() { fail BloodhoundError.Config("--headless-render needs a PNG path") }
+            i += 2u64
+        } else if arg == "--frames" {
+            if i + 1u64 >= args.len() { fail BloodhoundError.Config("--frames needs a frame count") }
+            i += 2u64
         } else if arg.starts_with("-") {
             fail BloodhoundError.Config("Unknown option: ${arg}")
         } else if target is .None {
@@ -324,6 +346,7 @@ priv fn parse_invocation(args: [str]) -> Invocation fails { BloodhoundError } {
             fail BloodhoundError.Config("Unexpected argument: ${arg}")
         }
     }
+    if literal_next { fail BloodhoundError.Config("-- must be followed by a target") }
     if mode is .Gui {
         return Invocation.Gui { target, read_only }
     }
@@ -571,9 +594,27 @@ priv fn strip_ident_quotes(raw: str) -> str {
     if n >= 2u64 {
         let first: u8 = raw.byte(0u64)
         let last: u8 = raw.byte(n - 1u64)
-        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) || (first == 96u8 && last == 96u8) {
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) || (first == 96u8 && last == 96u8) || (first == 91u8 && last == 93u8) {
+            let end: u64 = n - 1u64
+            if first == 91u8 {
+                let out: str = ""
+                out.push(raw[1u64..end])
+                return out
+            }
             let out: str = ""
-            out.push(raw[1u64..(n - 1u64)])
+            let start: u64 = 1u64
+            let i: u64 = 1u64
+            while i < end {
+                if raw.byte(i) == first && i + 1u64 < end && raw.byte(i + 1u64) == first {
+                    if i > start { out.push(raw[start..i]) }
+                    out.push(raw[i..(i + 1u64)])
+                    i += 2u64
+                    start = i
+                } else {
+                    i += 1u64
+                }
+            }
+            if start < end { out.push(raw[start..end]) }
             return out
         }
     }
@@ -597,7 +638,32 @@ priv fn split_tokens(s: str) -> Vec<str> {
             i += 1u64
         } else {
             let start: u64 = i
-            while i < n && !is_space_byte(s.byte(i)) { i += 1u64 }
+            while i < n {
+                let b: u8 = s.byte(i)
+                if is_space_byte(b) { break }
+                if b == 34u8 || b == 39u8 || b == 96u8 {
+                    let quote: u8 = b
+                    i += 1u64
+                    while i < n {
+                        if s.byte(i) == quote {
+                            if i + 1u64 < n && s.byte(i + 1u64) == quote {
+                                i += 2u64
+                            } else {
+                                i += 1u64
+                                break
+                            }
+                        } else {
+                            i += 1u64
+                        }
+                    }
+                } else if b == 91u8 {
+                    i += 1u64
+                    while i < n && s.byte(i) != 93u8 { i += 1u64 }
+                    if i < n { i += 1u64 }
+                } else {
+                    i += 1u64
+                }
+            }
             let tok: str = ""
             tok.push(s[start..i])
             out.push(move tok)
@@ -641,6 +707,7 @@ priv fn connect_spec_state(mut s: AppState, spec: ConnectionSpec) needs { std.sy
         spec.clone()
     }
     let label: str = display_connection(effective_spec)
+    let connected_msg: str = "Connected to ${label}"
     s.spec = .Some(move effective_spec)
     s.backend = move backend
     s.tables = move tables
@@ -654,8 +721,28 @@ priv fn connect_spec_state(mut s: AppState, spec: ConnectionSpec) needs { std.sy
     s.row_filter = ""
     s.result = QueryResult.empty()
     s.grid.sync_result(s.result)
-    s.status_msg = "Connected to ${label}"
+    s.status_msg = connected_msg.clone()
     s.error_msg = .None
+    let first: Option<TableInfo> = first_browsable_table(s.tables)
+    match first {
+        .Some(table) => {
+            if !browse_table_page(mut s, table, PageSpec.default()) {
+                s.error_msg = .None
+                s.status_msg = connected_msg.clone()
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn first_browsable_table(tables: Vec<TableInfo>) -> Option<TableInfo> {
+    for i in 0..tables.len() {
+        let .Some(t) = tables.get_cloned(i) else { break }
+        if !(t.kind is .Index) {
+            return .Some(t)
+        }
+    }
+    .None
 }
 
 priv fn toggle_read_only(mut s: AppState) {
@@ -1008,10 +1095,10 @@ priv fn count_label(n: u64, singular: str, plural: str) -> str {
 
 priv fn table_kind_badge(kind: TableKind) -> str {
     match kind {
-        .Table => "TBL",
-        .View => "VIEW",
-        .Index => "IDX",
-        .File => "FILE",
+        .Table => "",
+        .View => "view",
+        .Index => "index",
+        .File => "file",
     }
 }
 
@@ -1055,77 +1142,67 @@ priv fn editor_input(move e: ui.InputEvent) -> ui.Reply<AppMsg> {
     }
 }
 
+priv fn last_path_segment(path: str) -> str {
+    let n: u64 = path.len()
+    let i: u64 = n
+    while i > 0u64 {
+        let b: u8 = path.byte(i - 1u64)
+        if b == 47u8 || b == 92u8 {
+            let out: str = ""
+            out.push(path[i..n])
+            return out
+        }
+        i -= 1u64
+    }
+    path.clone()
+}
+
+priv fn connection_title(spec: ConnectionSpec) -> str {
+    if spec.kind is .Postgres {
+        display_connection(spec)
+    } else {
+        last_path_segment(spec.target)
+    }
+}
+
 priv fn draw_toolbar(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
     v.row("toolbar", ui.Box {
         w: .Fill,
-        h: .Fixed { pt: 48.0 },
+        h: .Fixed { pt: 44.0 },
         align: .Center,
         gap: 8.0,
-        pad: ui.Insets.xy(12.0, 0.0),
-        style: v.style(ui.Style {
-            bg: .Some(palette.toolbar_bg),
-            border_w: 1.0,
-            border: .Some(palette.border)
-        })
+        pad: ui.Insets { left: 20.0, top: 0.0, right: 8.0, bottom: 0.0 }
     }, |mut v| {
         let title: str = match s.spec {
             .Some(spec) => {
-                ui.kit.badge(mut v, "source_kind_badge", spec.kind.label(), .Accent, s.theme_mode.tokens_theme())
-                display_connection(spec)
+                v.text_box("source_kind_badge", spec.kind.label(), .Hug, .Fixed { pt: 20.0 }, v.style(ui.Style {
+                    bg: .Some(palette.header_bg),
+                    color: .Some(palette.text_muted),
+                    radius: 4.0,
+                    pad: ui.Insets.xy(6.0, 0.0),
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+                    text_trim: .Cap
+                }))
+                connection_title(spec)
             },
             .None => "No active source",
         }
-        v.text_box("active_connection", title, .Fill, .Hug, v.style(ui.Style {
-            color: .Some(palette.text),
-            font: ui_font(14.0, ui.FACE_SEMIBOLD)
-        }))
-        let ro_label: str = if s.read_only { "READ-ONLY" } else { "READ-WRITE" }
-        let ro_color: ui.Color = if s.read_only { palette.warn } else { palette.ok }
-        v.button_styled("toggle_readonly", ro_label, v.style(ui.Style {
-            bg: .Some(palette.panel_bg),
-            hover_bg: .Some(palette.row_hover_bg),
-            color: .Some(ro_color),
-            border_w: 1.0,
-            border: .Some(palette.border),
-            pad: ui.Insets.xy(10.0, 5.0),
-            radius: 6.0,
-            font: tabular_font(11.0)
-        }), AppMsg.ToggleReadOnly)
+        v.text_box("active_connection", title, .Hug, .Hug, v.style(label_style(palette.text, 13.0, ui.FACE_SEMIBOLD)))
+        let status_text: str = match s.error_msg.clone() {
+            .Some(msg) => msg,
+            .None => if s.status_msg.len() > 0u64 { s.status_msg.clone() } else { "Ready" },
+        }
+        let status_color: ui.Color = if s.error_msg.is_some() { palette.danger } else { palette.text_muted }
+        v.text_box("status_text", status_text, .Fill, .Hug, v.style(label_style(status_color, 12.0, ui.FACE_REGULAR)))
+        let ghost: ui.Style = palette.ghost_button()
+        let ro_label: str = if s.read_only { "Read-only" } else { "Read-write" }
+        let ro_color: ui.Color = if s.read_only { palette.warn } else { palette.text_muted }
+        v.button_box("toggle_readonly", ro_label, .Hug, .Fixed { pt: 28.0 }, v.style(ui.Style { color: .Some(ro_color), ..ghost }), AppMsg.ToggleReadOnly)
         let theme_label: str = "Theme: ${s.theme_mode.label()}"
-        let tool_btn_st = v.style(ui.Style {
-            bg: .Some(palette.panel_bg),
-            hover_bg: .Some(palette.row_hover_bg),
-            color: .Some(palette.text),
-            border_w: 1.0,
-            border: .Some(palette.border),
-            pad: ui.Insets.xy(10.0, 5.0),
-            radius: 6.0,
-            font: ui_font(12.0, ui.FACE_MEDIUM)
-        })
-        v.button_styled("toggle_theme", theme_label, tool_btn_st, AppMsg.ToggleTheme)
-        v.button_styled("export_csv", "Export CSV", tool_btn_st, AppMsg.ExportCsv)
-        v.button_styled("export_json", "Export JSON", tool_btn_st, AppMsg.ExportJson)
-    })
-    let status_text: str = match s.error_msg.clone() {
-        .Some(msg) => msg,
-        .None => if s.status_msg.len() > 0u64 { s.status_msg.clone() } else { "Ready" },
-    }
-    let status_color: ui.Color = if s.error_msg.is_some() { palette.danger } else { palette.text_muted }
-    v.row("status_bar", ui.Box {
-        w: .Fill,
-        h: .Fixed { pt: 26.0 },
-        align: .Center,
-        pad: ui.Insets.xy(12.0, 0.0),
-        style: v.style(ui.Style {
-            bg: .Some(palette.panel_bg),
-            border_w: 1.0,
-            border: .Some(palette.border)
-        })
-    }, |mut v| {
-        v.text_box("status_text", status_text, .Fill, .Hug, v.style(ui.Style {
-            color: .Some(status_color),
-            font: ui_font(12.0, ui.FACE_REGULAR)
-        }))
+        v.button_box("toggle_theme", theme_label, .Hug, .Fixed { pt: 28.0 }, v.style(ghost), AppMsg.ToggleTheme)
+        let sec_st = v.style(palette.secondary_button())
+        v.button_box("export_csv", "Export CSV", .Hug, .Fixed { pt: 28.0 }, sec_st, AppMsg.ExportCsv)
+        v.button_box("export_json", "Export JSON", .Hug, .Fixed { pt: 28.0 }, sec_st, AppMsg.ExportJson)
     })
 }
 
@@ -1133,158 +1210,67 @@ priv fn draw_sidebar(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
     v.scroll("sidebar", ui.Box {
         w: .Fixed { pt: SIDEBAR_WIDTH_PT },
         h: .Fill,
-        gap: 8.0,
-        pad: ui.Insets.all(10.0),
-        style: v.style(ui.Style {
-            bg: .Some(palette.panel_bg),
-            border_w: 1.0,
-            border: .Some(palette.border)
-        })
+        gap: 6.0,
+        pad: ui.Insets.xy(12.0, 4.0)
     }, |mut v| {
-        let field_st: ui.StyleId = v.style(ui.Style {
-            bg: .Some(palette.editor_bg),
+        let first_heading_base: ui.Style = ui.Style {
+            color: .Some(palette.text_subtle),
+            font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+            text_trim: .Cap,
+            pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 2.0 }
+        }
+        let heading_base: ui.Style = ui.Style {
+            color: .Some(palette.text_subtle),
+            font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+            text_trim: .Cap,
+            pad: ui.Insets { left: 8.0, top: 14.0, right: 8.0, bottom: 2.0 }
+        }
+        let first_heading_st = v.style(first_heading_base)
+        let heading_st = v.style(heading_base)
+        let sec_st = v.style(palette.secondary_button())
+        let ghost_st = v.style(palette.ghost_button())
+        let ghost_row_base: ui.Style = ui.Style {
+            hover_bg: .Some(palette.row_hover_bg),
             color: .Some(palette.text),
-            border_w: 1.0,
-            border: .Some(palette.border),
-            pad: ui.Insets.xy(8.0, 5.0),
-            radius: 4.0,
-            font: ui_font(12.0, ui.FACE_REGULAR)
-        })
-        let field_spec: ui.FieldSpec = ui.FieldSpec { style: field_st, h: .Fixed { pt: 30.0 } }
-        let heading_st = v.style(ui.Style {
-            color: .Some(palette.text_muted),
-            font: ui_font(11.0, ui.FACE_SEMIBOLD)
-        })
-        v.text_box("connection_heading", "Connection", .Fill, .Hug, heading_st)
-        v.field("target_input", "Path or postgres:// URI...", s.target_input, field_spec, |move text| AppMsg.TargetChanged(move text))
+            radius: 6.0,
+            pad: ui.Insets.xy(8.0, 0.0),
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+            text_trim: .Cap
+        }
+        let ghost_row_st = v.style(ghost_row_base)
+        v.text_box("connection_heading", "Connection", .Fill, .Hug, first_heading_st)
+        let target_spec: ui.FieldSpec = ui.FieldSpec { style: v.style(palette.field_style(s.target_input.len() == 0u64)), h: .Fixed { pt: 32.0 } }
+        v.field("target_input", "Path or postgres:// URI...", s.target_input, target_spec, |move text| AppMsg.TargetChanged(move text))
         v.row("connect_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-            v.button_styled("connect_btn", "Connect", v.style(ui.Style {
-                bg: .Some(palette.accent_soft),
-                hover_bg: .Some(palette.row_hover_bg),
-                color: .Some(palette.accent),
-                border_w: 1.0,
-                border: .Some(palette.accent),
-                pad: ui.Insets.xy(12.0, 6.0),
-                radius: 6.0,
-                font: ui_font(12.0, ui.FACE_MEDIUM)
-            }), AppMsg.ConnectTarget)
-            v.button_styled("save_profile_btn", "Save", v.style(ui.Style {
-                bg: .Some(palette.panel_bg),
-                hover_bg: .Some(palette.row_hover_bg),
-                color: .Some(palette.text),
-                border_w: 1.0,
-                border: .Some(palette.border),
-                pad: ui.Insets.xy(12.0, 6.0),
-                radius: 6.0,
-                font: ui_font(12.0, ui.FACE_MEDIUM)
-            }), AppMsg.SaveProfile)
+            v.button_box("connect_btn", "Connect", .Hug, .Fixed { pt: 28.0 }, sec_st, AppMsg.ConnectTarget)
+            v.button_box("save_profile_btn", "Save", .Hug, .Fixed { pt: 28.0 }, sec_st, AppMsg.SaveProfile)
         })
-        if s.store.data.profiles.len() > 0u64 {
-            v.text_box("saved_heading", "Saved", .Fill, .Hug, heading_st)
-            let item_st = v.style(ui.Style {
-                bg: .Some(palette.panel_bg),
-                hover_bg: .Some(palette.row_hover_bg),
-                color: .Some(palette.text),
-                border_w: 1.0,
-                border: .Some(palette.border),
-                pad: ui.Insets.xy(8.0, 4.0),
-                radius: 4.0,
-                font: ui_font(12.0, ui.FACE_REGULAR)
-            })
-            let remove_st = v.style(ui.Style {
-                bg: .Some(palette.panel_bg),
-                hover_bg: .Some(palette.row_hover_bg),
-                color: .Some(palette.danger),
-                border_w: 1.0,
-                border: .Some(palette.border),
-                pad: ui.Insets.xy(8.0, 4.0),
-                radius: 4.0,
-                font: ui_font(11.0, ui.FACE_MEDIUM)
-            })
-            for i in 0..s.store.data.profiles.len() {
-                let .Some(p) = s.store.data.profiles.get_view(i) else { break }
-                let profile_name: str = p.name.clone()
-                let profile_spec: ConnectionSpec = p.spec.clone()
-                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
-                    v.button_box("profile", profile_name.clone(), .Fill, .Hug, item_st, AppMsg.ConnectProfile(SavedProfile { name: profile_name.clone(), spec: profile_spec.clone() }))
-                    v.button_styled("remove_profile", "x", remove_st, AppMsg.RemoveProfile(profile_name.clone()))
-                })
-            }
-        }
-        v.row("history_header", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            v.text_box("history_heading", "History", .Fill, .Hug, heading_st)
-            if s.store.data.history.len() > 0u64 {
-                v.button_styled("clear_history", "Clear", v.style(ui.Style {
-                    bg: .Some(palette.panel_bg),
-                    hover_bg: .Some(palette.row_hover_bg),
-                    color: .Some(palette.text_muted),
-                    border_w: 1.0,
-                    border: .Some(palette.border),
-                    pad: ui.Insets.xy(8.0, 3.0),
-                    radius: 4.0,
-                    font: ui_font(11.0, ui.FACE_MEDIUM)
-                }), AppMsg.ClearHistory)
-            }
-        })
-        if s.store.data.history.len() == 0u64 {
-            v.text_box("history_empty", "No queries yet", .Fill, .Hug, v.style(ui.Style {
-                color: .Some(palette.text_subtle),
-                font: ui_font(11.5, ui.FACE_REGULAR)
-            }))
-        } else {
-            let hist_st = v.style(ui.Style {
-                bg: .Some(palette.panel_bg),
-                hover_bg: .Some(palette.row_hover_bg),
-                color: .Some(palette.text),
-                border_w: 1.0,
-                border: .Some(palette.border),
-                pad: ui.Insets.xy(8.0, 4.0),
-                radius: 4.0,
-                font: tabular_font(11.0)
-            })
-            let shown: u64 = std.num.min<u64>(s.store.data.history.len(), 12u64)
-            for i in 0..shown {
-                let .Some(h) = s.store.data.history.get_view(i) else { break }
-                let label: str = history_item_label(h.target_display, h.sql)
-                let sql_copy: str = h.sql.clone()
-                v.button_box("history_item_${i}", label, .Fill, .Hug, hist_st, AppMsg.LoadHistory(move sql_copy))
-            }
-        }
         v.text_box("tables_heading", "Tables", .Fill, .Hug, heading_st)
-        v.field("table_filter", "Filter tables...", s.table_filter, field_spec, |move text| AppMsg.TableFilterChanged(move text))
+        let filter_spec: ui.FieldSpec = ui.FieldSpec { style: v.style(palette.field_style(s.table_filter.len() == 0u64)), h: .Fixed { pt: 32.0 } }
+        v.field("table_filter", "Filter tables...", s.table_filter, filter_spec, |move text| AppMsg.TableFilterChanged(move text))
         let filtered: Vec<TableInfo> = filtered_tables(s.tables, s.table_filter)
         if filtered.len() == 0u64 {
             let empty_text: str = if s.tables.len() == 0u64 { "Connect to a source to list tables" } else { "No tables match the filter" }
-            v.text_box("tables_empty", empty_text, .Fill, .Hug, v.style(ui.Style {
-                color: .Some(palette.text_subtle),
-                font: ui_font(11.5, ui.FACE_REGULAR)
-            }))
+            v.text_box("tables_empty", empty_text, .Fill, .Hug, v.style(label_style(palette.text_subtle, 12.0, ui.FACE_REGULAR)))
         } else {
             let row_st = v.style(ui.Style {
-                bg: .None,
                 hover_bg: .Some(palette.row_hover_bg),
-                pad: ui.Insets.xy(6.0, 4.0),
-                radius: 4.0
+                pad: ui.Insets.xy(8.0, 0.0),
+                radius: 6.0
             })
             let sel_st = v.style(ui.Style {
                 bg: .Some(palette.accent_soft),
                 hover_bg: .Some(palette.row_hover_bg),
-                border_w: 1.0,
-                border: .Some(palette.accent),
-                pad: ui.Insets.xy(6.0, 4.0),
-                radius: 4.0
+                pad: ui.Insets.xy(8.0, 0.0),
+                radius: 6.0
             })
-            let badge_st = v.style(ui.Style {
-                bg: .Some(palette.header_bg),
-                color: .Some(palette.text_muted),
-                pad: ui.Insets.xy(5.0, 1.0),
-                radius: 3.0,
-                font: mono_font(10.0)
-            })
-            let tbl_text_st = v.style(ui.Style {
-                color: .Some(palette.text),
-                font: tabular_font(12.0)
-            })
+            let badge_st = v.style(label_style(palette.text_subtle, 12.0, ui.FACE_REGULAR))
+            let tbl_text_st = v.style(label_style(palette.text, 13.0, ui.FACE_REGULAR))
+            let tbl_sel_text_st = v.style(label_style(palette.text, 13.0, ui.FACE_MEDIUM))
+            let use_qualified: bool = match s.spec {
+                .Some(spec) => spec.kind is .Postgres,
+                .None => false,
+            }
             v.col("tables_list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
                 let has_name: bool = s.selected_table.is_some()
                 let selected_name: str = match s.selected_table.clone() {
@@ -1300,12 +1286,21 @@ priv fn draw_sidebar(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
                     let .Some(row_table) = filtered.get_cloned(i) else { break }
                     let is_sel: bool = has_name && selected_name == row_table.name && (!has_schema || selected_schema == row_table.schema)
                     let style_id: ui.StyleId = if is_sel { sel_st } else { row_st }
+                    let text_style: ui.StyleId = if is_sel { tbl_sel_text_st } else { tbl_text_st }
                     let kind_badge: str = table_kind_badge(row_table.kind)
-                    let name_label: str = row_table.qualified_name()
-                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: style_id }, |mut v| {
+                    let name_label: str = if use_qualified { row_table.qualified_name() } else { row_table.name.clone() }
+                    v.row_ix(i, ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: 28.0 },
+                        gap: 8.0,
+                        align: .Center,
+                        style: style_id
+                    }, |mut v| {
                         v.on_click(AppMsg.SelectTable(row_table.clone()))
-                        v.text_box("table_kind", kind_badge, .Hug, .Hug, badge_st)
-                        v.text_box("table_label", name_label, .Fill, .Hug, tbl_text_st)
+                        v.text_box("table_label", name_label, .Fill, .Hug, text_style)
+                        if kind_badge.len() > 0u64 {
+                            v.text_box("table_kind_badge", kind_badge, .Hug, .Hug, badge_st)
+                        }
                     })
                 }
             })
@@ -1313,8 +1308,10 @@ priv fn draw_sidebar(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
         if s.columns.len() > 0u64 {
             v.text_box("columns_heading", "Columns", .Fill, .Hug, heading_st)
             let col_st = v.style(ui.Style {
-                color: .Some(palette.text_subtle),
-                font: tabular_font(11.0)
+                color: .Some(palette.text_muted),
+                font: tabular_font(12.0),
+                text_trim: .Cap,
+                pad: ui.Insets.xy(8.0, 2.0)
             })
             for i in 0..s.columns.len() {
                 let .Some(col) = s.columns.get_view(i) else { break }
@@ -1322,11 +1319,47 @@ priv fn draw_sidebar(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
                 v.text_box("column_${i}", label, .Fill, .Hug, col_st)
             }
         }
+        if s.store.data.profiles.len() > 0u64 {
+            v.text_box("saved_heading", "Saved", .Fill, .Hug, heading_st)
+            for i in 0..s.store.data.profiles.len() {
+                let .Some(p) = s.store.data.profiles.get_view(i) else { break }
+                let profile_name: str = p.name.clone()
+                let profile_spec: ConnectionSpec = p.spec.clone()
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center }, |mut v| {
+                    v.button_box("profile", profile_name.clone(), .Fill, .Fixed { pt: 28.0 }, ghost_row_st, AppMsg.ConnectProfile(SavedProfile { name: profile_name.clone(), spec: profile_spec.clone() }))
+                    v.button_box("remove_profile", "Remove", .Hug, .Fixed { pt: 28.0 }, ghost_st, AppMsg.RemoveProfile(profile_name.clone()))
+                })
+            }
+        }
+        if s.store.data.history.len() > 0u64 {
+            v.row("history_header", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                v.text_box("history_heading", "History", .Fill, .Hug, heading_st)
+                v.button_box("clear_history", "Clear", .Hug, .Fixed { pt: 28.0 }, ghost_st, AppMsg.ClearHistory)
+            })
+            let shown: u64 = std.num.min<u64>(s.store.data.history.len(), 12u64)
+            for i in 0..shown {
+                let .Some(h) = s.store.data.history.get_view(i) else { break }
+                let label: str = history_item_label(h.target_display, h.sql)
+                let sql_copy: str = h.sql.clone()
+                v.button_box("history_item_${i}", label, .Fill, .Fixed { pt: 28.0 }, ghost_row_st, AppMsg.LoadHistory(move sql_copy))
+            }
+        }
     })
 }
 
 priv fn draw_main_content(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
-    v.col("main_content", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+    v.col("main_content", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 0.0,
+        style: v.style(ui.Style {
+            bg: .Some(palette.panel_bg),
+            radius: 10.0,
+            border_w: 0.5,
+            border: .Some(palette.edge),
+            clip_children: true
+        })
+    }, |mut v| {
         draw_editor_pane(mut v, s, palette)
         draw_results_pane(mut v, s, palette)
     })
@@ -1336,156 +1369,62 @@ priv fn draw_editor_pane(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) 
     v.col("editor_pane", ui.Box {
         w: .Fill,
         h: .Hug,
-        gap: 6.0,
-        pad: ui.Insets.all(10.0),
-        style: v.style(ui.Style {
-            bg: .Some(palette.bg),
-            border_w: 1.0,
-            border: .Some(palette.border)
-        })
+        gap: 0.0,
+        pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 12.0 }
     }, |mut v| {
-        v.row("editor_header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-            v.text_box("editor_heading", "SQL", .Hug, .Hug, v.style(ui.Style {
-                color: .Some(palette.text),
-                font: ui_font(13.0, ui.FACE_SEMIBOLD)
-            }))
-            let metrics: str = "${s.result.elapsed_ms} ms · ${count_label(s.result.row_count(), "row", "rows")} · ${count_label(s.result.col_count(), "col", "cols")}"
+        v.row("editor_header", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 8.0, align: .Center }, |mut v| {
+            v.text_box("editor_heading", "SQL", .Hug, .Hug, v.style(label_style(palette.text, 13.0, ui.FACE_MEDIUM)))
+            let metrics: str = if s.result.col_count() > 0u64 {
+                "${s.result.row_count()} · ${s.result.elapsed_ms} ms"
+            } else {
+                ""
+            }
             v.text_box("editor_metrics", metrics, .Fill, .Hug, v.style(ui.Style {
-                color: .Some(palette.text_muted),
-                font: tabular_font(11.5)
+                color: .Some(palette.text_subtle),
+                font: tabular_font(12.0),
+                text_trim: .Cap
             }))
-            v.button_styled("run_query", "Run (Cmd+Enter)", v.style(ui.Style {
-                bg: .Some(palette.accent_soft),
-                hover_bg: .Some(palette.row_hover_bg),
-                color: .Some(palette.accent),
-                border_w: 1.0,
-                border: .Some(palette.accent),
-                pad: ui.Insets.xy(12.0, 6.0),
-                radius: 6.0,
-                font: ui_font(12.0, ui.FACE_MEDIUM)
-            }), AppMsg.RunQuery)
+            v.text_box("run_hint", "Cmd+Enter", .Hug, .Hug, v.style(label_style(palette.text_subtle, 12.0, ui.FACE_REGULAR)))
+            v.button_box("run_query", "Run query", .Hug, .Fixed { pt: 28.0 }, v.style(palette.primary_button()), AppMsg.RunQuery)
         })
-        v.editor_in_styled("sql_editor", "Write SQL query...", .Fill, .Fixed { pt: 88.0 }, v.style(ui.Style {
+        let editor_color: ui.Color = if s.sql_text.len() == 0u64 { palette.text_subtle } else { palette.syntax_color(.Plain) }
+        v.editor_in_styled("sql_editor", "Write SQL query...", .Fill, .Fixed { pt: 96.0 }, v.style(ui.Style {
             bg: .Some(palette.editor_bg),
-            color: .Some(palette.text),
-            border_w: 1.0,
-            border: .Some(palette.border),
-            pad: ui.Insets.all(8.0),
-            radius: 4.0,
+            color: .Some(editor_color),
+            caret_ink: .Some(palette.accent_text),
+            pad: ui.Insets.all(10.0),
+            radius: 6.0,
             font: mono_font(13.0)
         }), s.sql_doc, s.sql_pane)
         v.on_input(|move e| editor_input(move e))
-        draw_sql_preview(mut v, s.sql_text, palette)
-    })
-}
-
-priv fn draw_sql_preview(mut v: ui.View<AppMsg>, sql: str, palette: Palette) {
-    v.scroll("sql_preview", ui.Box {
-        w: .Fill,
-        h: .Fixed { pt: 56.0 },
-        pad: ui.Insets.xy(10.0, 6.0),
-        style: v.style(ui.Style {
-            bg: .Some(palette.editor_bg),
-            border_w: 1.0,
-            border: .Some(palette.border),
-            radius: 4.0
-        })
-    }, |mut v| {
-        let lines: Vec<str> = sql.lines()
-        if lines.len() == 0u64 {
-            v.text_box("preview_empty", "SQL syntax preview", .Fill, .Hug, v.style(ui.Style {
-                color: .Some(palette.text_subtle),
-                font: mono_font(12.0)
-            }))
-        } else {
-            let font: ui.Font = mono_font(12.0)
-            let blank_st = v.style(ui.Style { color: .Some(palette.text_subtle), font })
-            let plain_st = v.style(ui.Style { color: .Some(palette.syntax_color(.Plain)), font })
-            let space_st = v.style(ui.Style { color: .Some(palette.syntax_color(.Space)), font })
-            let kw_st = v.style(ui.Style { color: .Some(palette.syntax_color(.Keyword)), font })
-            let str_st = v.style(ui.Style { color: .Some(palette.syntax_color(.StringLit)), font })
-            let comment_st = v.style(ui.Style { color: .Some(palette.syntax_color(.Comment)), font })
-            let num_st = v.style(ui.Style { color: .Some(palette.syntax_color(.Number)), font })
-            let type_st = v.style(ui.Style { color: .Some(palette.syntax_color(.Type)), font })
-            let fn_st = v.style(ui.Style { color: .Some(palette.syntax_color(.Function)), font })
-            let punct_st = v.style(ui.Style { color: .Some(palette.syntax_color(.Punctuation)), font })
-            let add_st = v.style(ui.Style { color: .Some(palette.syntax_color(.Addition)), font })
-            let del_st = v.style(ui.Style { color: .Some(palette.syntax_color(.Deletion)), font })
-            let info_st = v.style(ui.Style { color: .Some(palette.syntax_color(.Info)), font })
-            let lexer = syntax.start("sql")
-            for li in 0..lines.len() {
-                let line: str = lines[li].clone()
-                let spans: Vec<syntax.Span> = []
-                syntax.lex_line(mut lexer, line, mut spans)
-                v.row_ix(li, ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }, |mut v| {
-                    if spans.len() == 0u64 {
-                        v.text_box("blank", " ", .Hug, .Hug, blank_st)
-                    } else {
-                        for si in 0..spans.len() {
-                            let .Some(sp) = spans.get_view(si) else { break }
-                            let piece: str = ""
-                            if sp.end <= line.len() && sp.start <= sp.end {
-                                piece.push(line[sp.start..sp.end])
-                            }
-                            let tok_st: ui.StyleId = match sp.tone {
-                                .Plain | .Variable => plain_st,
-                                .Space => space_st,
-                                .Keyword | .Operator => kw_st,
-                                .StringLit => str_st,
-                                .Comment => comment_st,
-                                .Number | .Property | .Constant => num_st,
-                                .Type | .Parameter => type_st,
-                                .Function => fn_st,
-                                .Punctuation => punct_st,
-                                .Addition => add_st,
-                                .Deletion => del_st,
-                                .Info => info_st,
-                            }
-                            v.text_box("tok_${si}", piece, .Hug, .Hug, tok_st)
-                        }
-                    }
-                })
-            }
-        }
     })
 }
 
 priv fn draw_results_pane(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
     v.col("results_pane", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
-        v.row("filter_bar", ui.Box {
+        v.rect("results_rule", ui.Box {
             w: .Fill,
-            h: .Fixed { pt: 42.0 },
-            align: .Center,
-            gap: 8.0,
-            pad: ui.Insets.xy(10.0, 0.0),
-            style: v.style(ui.Style {
-                bg: .Some(palette.toolbar_bg),
-                border_w: 1.0,
-                border: .Some(palette.border)
-            })
-        }, |mut v| {
-            let field_st: ui.StyleId = v.style(ui.Style {
-                bg: .Some(palette.editor_bg),
-                color: .Some(palette.text),
-                border_w: 1.0,
-                border: .Some(palette.border),
-                pad: ui.Insets.xy(8.0, 5.0),
-                radius: 4.0,
-                font: ui_font(12.0, ui.FACE_REGULAR)
-            })
-            let field_spec: ui.FieldSpec = ui.FieldSpec { style: field_st, h: .Fixed { pt: 30.0 } }
-            v.field("row_filter", "WHERE / row filter...", s.row_filter, field_spec, |move text| AppMsg.RowFilterChanged(move text))
-            v.button_styled("apply_filter", "Apply", v.style(ui.Style {
-                bg: .Some(palette.panel_bg),
-                hover_bg: .Some(palette.row_hover_bg),
-                color: .Some(palette.text),
-                border_w: 1.0,
-                border: .Some(palette.border),
-                pad: ui.Insets.xy(10.0, 5.0),
-                radius: 6.0,
-                font: ui_font(12.0, ui.FACE_MEDIUM)
-            }), AppMsg.ApplyFilter)
+            h: .Fixed { pt: 1.0 },
+            style: v.style(ui.Style { bg: .Some(palette.border) })
         })
+        if s.browsing {
+            v.row("filter_bar", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: 48.0 },
+                align: .Center,
+                gap: 8.0,
+                pad: ui.Insets.xy(16.0, 0.0)
+            }, |mut v| {
+                let filter_spec: ui.FieldSpec = ui.FieldSpec { style: v.style(palette.field_style(s.row_filter.len() == 0u64)), h: .Fixed { pt: 32.0 } }
+                v.field("row_filter", "WHERE clause, for example id > 100", s.row_filter, filter_spec, |move text| AppMsg.RowFilterChanged(move text))
+                v.button_box("apply_filter", "Apply", .Hug, .Fixed { pt: 28.0 }, v.style(palette.secondary_button()), AppMsg.ApplyFilter)
+            })
+            v.rect("filter_rule", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: 1.0 },
+                style: v.style(ui.Style { bg: .Some(palette.border) })
+            })
+        }
         draw_grid(mut v, "result_grid", s.result, s.page, s.grid, palette, map_grid_event)
     })
 }

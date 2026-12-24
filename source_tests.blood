@@ -230,6 +230,8 @@ test "PageSpec pagination helpers" {
 
 test "SqliteSource lifecycle and queries" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let empty: Vec<u8> = []
+        std.sys.Fs.write("/test.db", empty)?
         let src = SqliteSource.open(ConnectionSpec.sqlite("/test.db", false))?
         let setup = src.exec_sql("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN DEFAULT 1, meta JSON, score REAL, avatar BLOB, note TEXT DEFAULT 'none'); CREATE INDEX idx_users_name ON users(name); CREATE VIEW active_users AS SELECT id, name FROM users WHERE active = 1;")?
         assert setup.columns.len() == 0u64
@@ -359,6 +361,8 @@ test "SqliteSource lifecycle and queries" {
 
 test "SqliteSource read-only rejects writes" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let empty: Vec<u8> = []
+        std.sys.Fs.write("/ro.db", empty)?
         let rw = SqliteSource.open(ConnectionSpec.sqlite("/ro.db", false))?
         let _ = rw.exec_sql("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")?
         let _ = rw.exec_sql("INSERT INTO t (name) VALUES ('x')")?

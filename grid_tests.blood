@@ -169,8 +169,8 @@ test "theme palettes expose distinct dark and light tokens with full pill and sy
     assert ThemeMode.Dark.toggle().toggle() is .Dark
     assert ThemeMode.Dark.label() == "Dark"
     assert ThemeMode.Light.label() == "Light"
-    assert ThemeMode.Dark.tokens_theme() is ui.tokens.Theme.Dark
-    assert ThemeMode.Light.tokens_theme() is ui.tokens.Theme.Light
+    assert tokens_theme(ThemeMode.Dark) is ui.tokens.Theme.Dark
+    assert tokens_theme(ThemeMode.Light) is ui.tokens.Theme.Light
 
     let cells: Vec<CellVal> = [
         .Null,

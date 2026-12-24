@@ -7,9 +7,17 @@ priv struct AtExportRow {
 }
 
 priv fn at_seed_db() -> () needs { std.sys.Fs, std.sys.Clock } fails { BloodhoundError } {
+    let empty: Vec<u8> = []
+    try {
+        std.sys.Fs.write("/ui_test.db", empty)?
+    } catch {
+        std.sys.IoError { .. } => fail BloodhoundError.Io("Cannot seed /ui_test.db")
+    }
     let src = SqliteSource.open(ConnectionSpec.sqlite("/ui_test.db", false))?
     let _ = src.exec_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL);")?
     let _ = src.exec_sql("INSERT INTO items (id, name, price) VALUES (1, 'Ada', 1.5), (2, 'Grace', 2.25), (3, 'Linus', 3.0)")?
+    let _ = src.exec_sql("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);")?
+    let _ = src.exec_sql("INSERT INTO notes (id, body) VALUES (1, 'First note'), (2, 'Second note')")?
 }
 
 priv fn at_connected_app() -> AppState needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
@@ -44,6 +52,12 @@ priv fn at_last_export(s: AppState) -> str {
 }
 
 priv fn at_seed_shop_db() -> () needs { std.sys.Fs, std.sys.Clock } fails { BloodhoundError } {
+    let empty: Vec<u8> = []
+    try {
+        std.sys.Fs.write("/shop.db", empty)?
+    } catch {
+        std.sys.IoError { .. } => fail BloodhoundError.Io("Cannot seed /shop.db")
+    }
     let src = SqliteSource.open(ConnectionSpec.sqlite("/shop.db", false))?
     let _ = src.exec_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL); CREATE TABLE tags (id INTEGER PRIMARY KEY, label TEXT);")?
     let _ = src.exec_sql("INSERT INTO items (id, name, price) VALUES (1, 'Apple', 1.5), (2, 'Banana', 0.75), (3, 'Cherry', 4.0)")?
@@ -276,9 +290,16 @@ test "CLI lists and queries CSV files in MemFs" {
 test "app renders pre-connected SQLite state through Scene and FakeShell" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
         let state = at_connected_app()?
-        assert state.tables.len() == 1u64
+        assert state.tables.len() == 2u64
         assert state.tables[0].name == "items"
+        assert state.tables[1].name == "notes"
         assert state.error_msg.is_none()
+        assert state.browsing
+        assert state.result.rows.len() == 3u64
+        match state.selected_table.clone() {
+            .Some(name) => assert name == "items",
+            .None => assert false,
+        }
         assert state.theme_mode is .Dark
         let w = ui.Scene.open<AppMsg>(256u64, 1280.0, 800.0)
         let sh = ui.FakeShell {}
@@ -300,24 +321,24 @@ test "selecting a table in the sidebar loads rows into the result grid" {
         let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
         let before: u64 = sh.presented
         assert w.control(at_table_row(0u64)) is .Some(_)
+        assert w.control(at_table_row(1u64)) is .Some(_)
 
-        w.input_with(mut state, ui.Input.Activate { id: at_table_row(0u64) }, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+        w.input_with(mut state, ui.Input.Activate { id: at_table_row(1u64) }, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
             app_on(mut s, move msg, move cmds)
         })
         let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
         assert sh.presented > before
-        assert at_opt_is(state.selected_table, "items")
+        assert at_opt_is(state.selected_table, "notes")
         assert state.browsing
         assert state.error_msg.is_none()
-        assert state.result.rows.len() == 3u64
-        assert state.result.columns.len() == 3u64
+        assert state.result.rows.len() == 2u64
+        assert state.result.columns.len() == 2u64
         assert state.result.columns[0].name == "id"
-        assert state.result.columns[1].name == "name"
-        assert state.result.rows[0].cells[1].display_text() == "Ada"
-        assert state.result.rows[1].cells[1].display_text() == "Grace"
-        assert state.result.rows[2].cells[1].display_text() == "Linus"
-        assert state.columns.len() == 3u64
-        assert state.status_msg.contains("Browsing main.items")
+        assert state.result.columns[1].name == "body"
+        assert state.result.rows[0].cells[1].display_text() == "First note"
+        assert state.result.rows[1].cells[1].display_text() == "Second note"
+        assert state.columns.len() == 2u64
+        assert state.status_msg.contains("Browsing main.notes")
     }
 }
 

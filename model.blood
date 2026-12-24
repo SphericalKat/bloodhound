@@ -411,6 +411,24 @@ priv fn sql_tokens(sql: str) -> Vec<str> {
                     i += 1u64
                 }
             }
+        } else if b == '`' {
+            i += 1u64
+            while i < n {
+                if bs[i] == '`' {
+                    if i + 1u64 < n && bs[i + 1u64] == '`' {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+        } else if b == '[' {
+            i += 1u64
+            while i < n && bs[i] != ']' { i += 1u64 }
+            if i < n { i += 1u64 }
         } else if b == '$' {
             let tag_start: u64 = i + 1u64
             let j: u64 = tag_start

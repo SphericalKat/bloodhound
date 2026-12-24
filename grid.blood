@@ -100,7 +100,7 @@ pub fn draw_grid<Msg: std.Clone>(
     v.col(key, ui.Box {
         w: .Fill,
         h: .Fill,
-        style: v.style(ui.Style { bg: .Some(palette.bg), color: .Some(palette.text) })
+        style: v.style(ui.Style { color: .Some(palette.text) })
     }, |mut v| {
         if result.columns.is_empty() {
             draw_empty_status(mut v, result, palette)
@@ -112,7 +112,7 @@ pub fn draw_grid<Msg: std.Clone>(
     })
 }
 
-priv const GUTTER_WIDTH_PT: f32 = 52.0
+priv const GUTTER_WIDTH_PT: f32 = 48.0
 
 priv fn build_vlist(row_count: u64, viewport_h: f32) -> ui.VList {
     let row_units: i64 = ui.engine.units(ROW_HEIGHT_PT)
@@ -120,7 +120,7 @@ priv fn build_vlist(row_count: u64, viewport_h: f32) -> ui.VList {
     let heads: Vec<bool> = Vec.filled(row_count, false)
     let grown: u64 = std.u64.saturating_add(row_count, 4u64)
     let cap: u64 = std.num.min<u64>(grown, std.u64.MAX - 1u64)
-    ui.VList.from(cap, 0u64, heights, heads, viewport_h, 0.0)
+    ui.VList.from(cap, 0u64, heights, heads, viewport_h, 480.0)
 }
 
 priv fn clamp_step(cur: u64, delta: i64, max: u64) -> u64 {
@@ -151,23 +151,36 @@ priv fn is_sorted_by(page: PageSpec, name: str) -> bool {
     }
 }
 
-priv fn draw_empty_status<Msg: std.Clone>(mut v: ui.View<Msg>, result: QueryResult, palette: Palette) {
-    let heading: str = if result.status_text.len() > 0u64 {
-        result.status_text.clone()
-    } else if result.rows_affected > 0u64 {
-        "Rows affected: ${result.rows_affected}"
-    } else {
-        "No query results yet"
+priv fn is_numeric_col(result: QueryResult, c: u64) -> bool {
+    for r in 0..result.rows.len() {
+        let .Some(row) = result.rows.get_view(r) else { break }
+        let .Some(cell) = row.cells.get_view(c) else { continue }
+        match cell {
+            .Null => (),
+            .Int(_) | .Float(_) | .Bool(_) => return true,
+            .Text(_) | .Json(_) | .Blob(_) => return false,
+        }
     }
-    v.col("empty_status", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }, |mut v| {
-        v.text_box("empty_title", heading, .Hug, .Hug, v.style(ui.Style {
-            color: .Some(palette.text),
-            font: ui_font(15.0, ui.FACE_MEDIUM)
-        }))
-        v.text_box("empty_meta", "${result.elapsed_ms} ms", .Hug, .Hug, v.style(ui.Style {
-            color: .Some(palette.text_muted),
-            font: tabular_font(12.0)
-        }))
+    false
+}
+
+priv fn draw_empty_status<Msg: std.Clone>(mut v: ui.View<Msg>, result: QueryResult, palette: Palette) {
+    v.col("empty_status", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Start,
+        justify: .Start,
+        pad: ui.Insets.all(16.0),
+        gap: 4.0
+    }, |mut v| {
+        v.text_box("empty_title", "No rows to show", .Hug, .Hug, v.style(label_style(palette.text, 13.0, ui.FACE_MEDIUM)))
+        if result.elapsed_ms > 0u64 {
+            v.text_box("empty_meta", "${result.elapsed_ms} ms", .Hug, .Hug, v.style(ui.Style {
+                color: .Some(palette.text_subtle),
+                font: tabular_font(12.0),
+                text_trim: .Cap
+            }))
+        }
     })
 }
 
@@ -182,6 +195,11 @@ priv fn draw_grid_body<Msg: std.Clone>(
     v.row("body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
         draw_table(mut v, result, page, grid, palette, map_event)
         if grid.inspector_open {
+            v.rect("inspector_edge", ui.Box {
+                w: .Fixed { pt: 1.0 },
+                h: .Fill,
+                style: v.style(ui.Style { bg: .Some(palette.border) })
+            })
             draw_inspector(mut v, result, grid, palette, map_event)
         }
     })
@@ -197,87 +215,54 @@ priv fn draw_table<Msg: std.Clone>(
 ) {
     v.col("table", ui.Box { w: .Fill, h: .Fill }, |mut v| {
         draw_header(mut v, result, page, palette, map_event)
+        v.rect("header_rule", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 1.0 },
+            style: v.style(ui.Style { bg: .Some(palette.border) })
+        })
         let at: ui.ListAt = grid.vlist.shown()
         v.list("rows", ui.Box {
             w: .Fill,
             h: .Fill,
-            style: v.style(ui.Style { bg: .Some(palette.row_bg), clip_children: true })
+            style: v.style(ui.Style { clip_children: true })
         }, at, |mut v| {
-            let row_st = v.style(ui.Style { bg: .Some(palette.row_bg), clip_children: true })
-            let row_alt_st = v.style(ui.Style { bg: .Some(palette.row_alt_bg), clip_children: true })
+            let row_st = v.style(ui.Style { clip_children: true })
             let row_sel_st = v.style(ui.Style { bg: .Some(palette.row_selected_bg), clip_children: true })
             let cell_st = v.style(ui.Style {
-                bg: .None,
                 hover_bg: .Some(palette.row_hover_bg),
                 clip_children: true,
                 pad: ui.Insets.xy(8.0, 0.0)
             })
             let cell_sel_st = v.style(ui.Style {
                 bg: .Some(palette.accent_soft),
-                border_w: 1.0,
-                border: .Some(palette.accent),
+                hover_bg: .Some(palette.row_hover_bg),
                 clip_children: true,
                 pad: ui.Insets.xy(8.0, 0.0)
             })
             let gutter_st = v.style(ui.Style {
                 color: .Some(palette.text_subtle),
-                font: ui.Font.aligned(11.5, ui.FACE_TABULAR_MONO, ui.TextAlign.Right),
-                pad: ui.Insets.xy(10.0, 0.0)
-            })
-            let c_null: CellVal = .Null
-            let c_bool: CellVal = .Bool(true)
-            let c_num: CellVal = .Int(0i64)
-            let c_text: CellVal = .Text("")
-            let c_json: CellVal = .Json("")
-            let empty_bytes: Vec<u8> = []
-            let c_blob: CellVal = .Blob(empty_bytes)
-            let null_pill = palette.cell_pill(c_null)
-            let bool_pill = palette.cell_pill(c_bool)
-            let num_pill = palette.cell_pill(c_num)
-            let text_pill = palette.cell_pill(c_text)
-            let json_pill = palette.cell_pill(c_json)
-            let blob_pill = palette.cell_pill(c_blob)
-            let null_st = v.style(ui.Style {
-                bg: .Some(null_pill.bg),
-                color: .Some(null_pill.fg),
-                pad: ui.Insets.xy(6.0, 2.0),
-                radius: 4.0,
-                font: mono_font(11.5)
-            })
-            let bool_st = v.style(ui.Style {
-                bg: .Some(bool_pill.bg),
-                color: .Some(bool_pill.fg),
-                pad: ui.Insets.xy(6.0, 2.0),
-                radius: 4.0,
-                font: mono_font(11.5)
-            })
-            let json_st = v.style(ui.Style {
-                bg: .Some(json_pill.bg),
-                color: .Some(json_pill.fg),
-                pad: ui.Insets.xy(6.0, 2.0),
-                radius: 4.0,
-                font: mono_font(11.5)
-            })
-            let blob_st = v.style(ui.Style {
-                bg: .Some(blob_pill.bg),
-                color: .Some(blob_pill.fg),
-                pad: ui.Insets.xy(6.0, 2.0),
-                radius: 4.0,
-                font: mono_font(11.5)
+                font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, ui.TextAlign.Right),
+                text_trim: .Cap,
+                pad: ui.Insets { left: 8.0, top: 0.0, right: 12.0, bottom: 0.0 }
             })
             let num_st = v.style(ui.Style {
-                color: .Some(num_pill.fg),
-                font: ui.Font.aligned(12.5, ui.FACE_TABULAR_MONO, ui.TextAlign.Right)
+                color: .Some(palette.text),
+                font: ui.Font.aligned(13.0, ui.FACE_TABULAR_MONO, ui.TextAlign.Right),
+                text_trim: .Cap
             })
-            let txt_st = v.style(ui.Style {
-                color: .Some(text_pill.fg),
-                font: ui_font(12.5, ui.FACE_REGULAR)
+            let txt_st = v.style(label_style(palette.text, 13.0, ui.FACE_REGULAR))
+            let null_st = v.style(label_style(palette.text_subtle, 13.0, ui.FACE_REGULAR))
+            let bool_st = v.style(label_style(palette.text_muted, 13.0, ui.FACE_REGULAR))
+            let mono_st = v.style(ui.Style {
+                color: .Some(palette.text_muted),
+                font: mono_font(12.0),
+                text_trim: .Cap
             })
             for r in at.first..at.end {
                 if r >= result.rows.len() { break }
                 let .Some(row) = result.rows.get_view(r) else { break }
                 let is_sel: bool = is_selected_row(grid, r)
-                let rs: ui.StyleId = if is_sel { row_sel_st } else if r % 2u64 == 0u64 { row_st } else { row_alt_st }
+                let rs: ui.StyleId = if is_sel { row_sel_st } else { row_st }
                 let row_num: u64 = std.u64.saturating_add(std.u64.saturating_add(page.offset, r), 1u64)
                 v.row_ix(r, ui.Box {
                     w: .Fill,
@@ -290,14 +275,18 @@ priv fn draw_table<Msg: std.Clone>(
                         let .Some(cell) = row.cells.get_view(c) else { continue }
                         let cell_sel: bool = is_sel && grid.selected_col == c
                         let cs: ui.StyleId = if cell_sel { cell_sel_st } else { cell_st }
+                        let numeric: bool = is_numeric_col(result, c)
+                        let col_w: ui.Sizing = if numeric { .Fixed { pt: 112.0 } } else { .Fill }
+                        let col_min: f32 = if numeric { 0.0 } else { 140.0 }
                         v.row_ix(c, ui.Box {
-                            w: .Fill,
+                            w: col_w,
+                            min_w: col_min,
                             h: .Fixed { pt: ROW_HEIGHT_PT },
                             align: .Center,
                             style: cs
                         }, |mut v| {
                             v.on_click(map_event(GridEvent.SelectCell { row: r, col: c }))
-                            draw_cell_value(mut v, cell, num_st, txt_st, null_st, bool_st, json_st, blob_st)
+                            draw_cell_value(mut v, cell, num_st, txt_st, null_st, bool_st, mono_st)
                         })
                     }
                 })
@@ -316,25 +305,20 @@ priv fn draw_header<Msg: std.Clone>(
     v.row("header", ui.Box {
         w: .Fill,
         h: .Fixed { pt: HEADER_HEIGHT_PT },
-        align: .Center,
-        style: v.style(ui.Style {
-            bg: .Some(palette.header_bg),
-            border_w: 1.0,
-            border: .Some(palette.border)
-        })
+        align: .Center
     }, |mut v| {
-        let name_st = v.style(ui.Style {
-            color: .Some(palette.text),
-            font: ui_font(12.5, ui.FACE_SEMIBOLD)
+        let name_base: ui.Style = label_style(palette.text_muted, 13.0, ui.FACE_MEDIUM)
+        let name_st = v.style(name_base)
+        let name_right_st = v.style(ui.Style {
+            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, ui.TextAlign.Right),
+            ..name_base
         })
-        let type_st = v.style(ui.Style {
-            color: .Some(palette.text_muted),
-            font: tabular_font(11.0)
-        })
+        let type_st = v.style(label_style(palette.text_subtle, 12.0, ui.FACE_REGULAR))
         let gutter_st = v.style(ui.Style {
             color: .Some(palette.text_subtle),
-            font: ui.Font.aligned(11.5, ui.FACE_TABULAR_MONO, ui.TextAlign.Right),
-            pad: ui.Insets.xy(10.0, 0.0)
+            font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, ui.TextAlign.Right),
+            text_trim: .Cap,
+            pad: ui.Insets { left: 8.0, top: 0.0, right: 12.0, bottom: 0.0 }
         })
         let header_cell_st = v.style(ui.Style {
             hover_bg: .Some(palette.row_hover_bg),
@@ -360,15 +344,20 @@ priv fn draw_header<Msg: std.Clone>(
                 std.text.upper(col.data_type)
             }
             if col.is_primary_key { type_label.push(" · PK") }
+            let numeric: bool = is_numeric_col(result, c)
+            let col_w: ui.Sizing = if numeric { .Fixed { pt: 112.0 } } else { .Fill }
+            let col_min: f32 = if numeric { 0.0 } else { 140.0 }
+            let name_style: ui.StyleId = if numeric { name_right_st } else { name_st }
             v.row_ix(c, ui.Box {
-                w: .Fill,
+                w: col_w,
+                min_w: col_min,
                 h: .Fixed { pt: HEADER_HEIGHT_PT },
                 align: .Center,
                 gap: 6.0,
                 style: header_cell_st
             }, |mut v| {
                 v.on_click(map_event(GridEvent.SortColumn { col_name: col_name.clone() }))
-                v.text_box("col_name", title, .Hug, .Hug, name_st)
+                v.text_box("col_name", title, .Fill, .Hug, name_style)
                 v.text_box("col_type", type_label, .Hug, .Hug, type_st)
             })
         }
@@ -382,16 +371,15 @@ priv fn draw_cell_value<Msg: std.Clone>(
     txt_st: ui.StyleId,
     null_st: ui.StyleId,
     bool_st: ui.StyleId,
-    json_st: ui.StyleId,
-    blob_st: ui.StyleId,
+    mono_st: ui.StyleId,
 ) {
     match cell {
-        .Null => v.text("val", "NULL", null_st),
-        .Bool(b) => v.text("val", if b { "true" } else { "false" }, bool_st),
+        .Null => v.text_box("val", "NULL", .Fill, .Hug, null_st),
+        .Bool(b) => v.text_box("val", if b { "true" } else { "false" }, .Fill, .Hug, bool_st),
         .Int(_) | .Float(_) => v.text_box("val", cell.display_text(), .Fill, .Hug, num_st),
         .Text(s) => v.text_box("val", preview_text(s), .Fill, .Hug, txt_st),
-        .Json(s) => v.text("val", preview_text(s), json_st),
-        .Blob(bytes) => v.text("val", blob_preview(bytes), blob_st),
+        .Json(s) => v.text_box("val", preview_text(s), .Fill, .Hug, mono_st),
+        .Blob(bytes) => v.text_box("val", blob_preview(bytes), .Fill, .Hug, mono_st),
     }
 }
 
@@ -439,52 +427,35 @@ priv fn draw_inspector<Msg: std.Clone>(
     v.col("inspector", ui.Box {
         w: .Fixed { pt: INSPECTOR_WIDTH_PT },
         h: .Fill,
-        gap: 10.0,
-        pad: ui.Insets.all(12.0),
+        gap: 12.0,
+        pad: ui.Insets.all(16.0),
         style: v.style(ui.Style {
             bg: .Some(palette.inspector_bg),
-            border_w: 1.0,
-            border: .Some(palette.border)
+            clip_children: true
         })
     }, |mut v| {
         v.row("inspector_header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
             v.col("inspector_title", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-                v.text_box("inspector_col_name", col_name, .Fill, .Hug, v.style(ui.Style {
-                    color: .Some(palette.text),
-                    font: ui_font(14.0, ui.FACE_SEMIBOLD)
-                }))
-                v.text_box("inspector_col_meta", meta, .Fill, .Hug, v.style(ui.Style {
-                    color: .Some(palette.text_muted),
-                    font: tabular_font(11.0)
-                }))
+                v.text_box("inspector_col_name", col_name, .Fill, .Hug, v.style(label_style(palette.text, 13.0, ui.FACE_MEDIUM)))
+                v.text_box("inspector_col_meta", meta, .Fill, .Hug, v.style(label_style(palette.text_muted, 12.0, ui.FACE_REGULAR)))
             })
-            let pill = palette.cell_pill(cell)
-            v.text_box("inspector_type_pill", type_tag, .Hug, .Hug, v.style(ui.Style {
+            let pill: TypePillColors = palette.cell_pill(cell)
+            v.text_box("inspector_type_pill", type_tag, .Hug, .Fixed { pt: 20.0 }, v.style(ui.Style {
                 bg: .Some(pill.bg),
-                color: .Some(pill.fg),
-                pad: ui.Insets.xy(6.0, 2.0),
+                color: .Some(palette.text_muted),
+                pad: ui.Insets.xy(6.0, 0.0),
                 radius: 4.0,
-                font: mono_font(11.0)
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+                text_trim: .Cap
             }))
-            v.button_styled("close_inspector", "Close", v.style(ui.Style {
-                bg: .Some(palette.panel_bg),
-                hover_bg: .Some(palette.row_hover_bg),
-                color: .Some(palette.text),
-                border_w: 1.0,
-                border: .Some(palette.border),
-                pad: ui.Insets.xy(10.0, 4.0),
-                radius: 6.0,
-                font: ui_font(12.0, ui.FACE_MEDIUM)
-            }), map_event(GridEvent.CloseInspector))
+            v.button_box("close_inspector", "Close", .Hug, .Fixed { pt: 24.0 }, v.style(palette.ghost_button()), map_event(GridEvent.CloseInspector))
         })
         v.scroll("detail", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
-            v.text_box("inspector_coords", coords, .Fill, .Hug, v.style(ui.Style {
-                color: .Some(palette.text_muted),
-                font: ui_font(12.0, ui.FACE_REGULAR)
-            }))
+            v.text_box("inspector_coords", coords, .Fill, .Hug, v.style(label_style(palette.text_muted, 12.0, ui.FACE_REGULAR)))
             v.text_box("inspector_len", len_text, .Fill, .Hug, v.style(ui.Style {
                 color: .Some(palette.text_subtle),
-                font: tabular_font(11.5)
+                font: tabular_font(12.0),
+                text_trim: .Cap
             }))
             v.rect("inspector_rule", ui.Box {
                 w: .Fill,
@@ -517,38 +488,39 @@ priv fn draw_footer<Msg: std.Clone>(
             .None => "Rows ${start}-${end}",
         }
     }
+    let no_rows: bool = match result.total_rows {
+        .Some(total) => total == 0u64,
+        .None => false,
+    }
+    v.rect("footer_rule", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 1.0 },
+        style: v.style(ui.Style { bg: .Some(palette.border) })
+    })
     v.row("footer", ui.Box {
         w: .Fill,
-        h: .Fixed { pt: 32.0 },
+        h: .Fixed { pt: 40.0 },
         align: .Center,
-        gap: 10.0,
-        style: v.style(ui.Style {
-            bg: .Some(palette.toolbar_bg),
-            border_w: 1.0,
-            border: .Some(palette.border),
-            pad: ui.Insets.xy(12.0, 0.0)
-        })
+        gap: 8.0,
+        pad: ui.Insets.xy(16.0, 0.0)
     }, |mut v| {
         v.text_box("footer_status", range_text, .Fill, .Hug, v.style(ui.Style {
             color: .Some(palette.text_muted),
-            font: ui_font(12.0, ui.FACE_REGULAR)
+            font: tabular_font(12.0),
+            text_trim: .Cap
         }))
-        v.text_box("footer_elapsed", "${result.elapsed_ms} ms", .Hug, .Hug, v.style(ui.Style {
-            color: .Some(palette.text_subtle),
-            font: tabular_font(12.0)
-        }))
-        let btn_st = v.style(ui.Style {
-            bg: .Some(palette.panel_bg),
-            hover_bg: .Some(palette.row_hover_bg),
-            color: .Some(palette.text),
-            border_w: 1.0,
-            border: .Some(palette.border),
-            pad: ui.Insets.xy(10.0, 4.0),
-            radius: 6.0,
-            font: ui_font(12.0, ui.FACE_MEDIUM)
-        })
-        v.button_styled("prev_page", "Prev", btn_st, map_event(GridEvent.PrevPage))
-        v.button_styled("next_page", "Next", btn_st, map_event(GridEvent.NextPage))
+        if result.elapsed_ms > 0u64 {
+            v.text_box("footer_elapsed", "${result.elapsed_ms} ms", .Hug, .Hug, v.style(ui.Style {
+                color: .Some(palette.text_subtle),
+                font: tabular_font(12.0),
+                text_trim: .Cap
+            }))
+        }
+        if !no_rows {
+            let btn_st = v.style(palette.secondary_button())
+            v.button_box("prev_page", "Prev", .Hug, .Fixed { pt: 24.0 }, btn_st, map_event(GridEvent.PrevPage))
+            v.button_box("next_page", "Next", .Hug, .Fixed { pt: 24.0 }, btn_st, map_event(GridEvent.NextPage))
+        }
     })
 }
 
