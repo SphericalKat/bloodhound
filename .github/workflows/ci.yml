@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.22
+        run: |
+          set -euo pipefail
+          VERSION="0.0.22"
+          ASSET="blood-${VERSION}-macos-arm64.tar.gz"
+          BASE="https://github.com/anomalyco/blood/releases/download/v${VERSION}"
+          WORK="$RUNNER_TEMP/blood-${VERSION}"
+          mkdir -p "$WORK"
+          curl -fsSL --retry 3 -o "$WORK/$ASSET" "$BASE/$ASSET"
+          curl -fsSL --retry 3 -o "$WORK/SHA256SUMS.txt" "$BASE/SHA256SUMS.txt"
+          expected="$(awk -v asset="$ASSET" '$2 == asset { print $1 }' "$WORK/SHA256SUMS.txt")"
+          test -n "$expected"
+          actual="$(shasum -a 256 "$WORK/$ASSET" | awk '{ print $1 }')"
+          test "$expected" = "$actual"
+          echo "Verified $ASSET ($actual)"
+          curl -fsSL --retry 3 -o "$WORK/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v${VERSION}/tools/install/install.sh"
+          sh "$WORK/install.sh" --version "$VERSION" --archive "$WORK/$ASSET" --checksums "$WORK/SHA256SUMS.txt"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Lint
+        run: blood lint model.blood sqlite_source.blood pg_source.blood file_source.blood export.blood store.blood theme.blood grid.blood app.blood main.blood
+
+      - name: Build and package app
+        run: ./scripts/package-macos.sh 0.1.0-ci
+
+      - name: Verify app bundle
+        run: |
+          set -euo pipefail
+          codesign --verify --deep --strict dist/Bloodhound.app
+          test -x dist/Bloodhound.app/Contents/MacOS/Bloodhound
+          dist/Bloodhound.app/Contents/MacOS/Bloodhound --version
+          ls -lh dist/

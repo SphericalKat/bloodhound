@@ -7,3 +7,17 @@
 *.o
 *.obj
 /bloodhound
+
+# Build and packaging output
+dist/
+*.app/
+*.dmg
+*.zip
+*.sha256
+*.icns
+*.iconset/
+
+# Tear test harness
+tear/node_modules/
+tear/bun.lock
+.tear-failures/
