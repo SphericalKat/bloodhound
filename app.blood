@@ -23,6 +23,10 @@ pub enum AppMsg {
     RunQuery,
     SqlInsertText(str),
     SqlBackspace,
+    SqlMoveLeft,
+    SqlMoveRight,
+    SqlMoveHome,
+    SqlMoveEnd,
     ApplyFilter,
     ExportCsv,
     ExportJson,
@@ -34,11 +38,13 @@ pub struct AppState {
     pub spec: Option<ConnectionSpec> = .None,
     pub backend: ActiveBackend = ActiveBackend.None,
     pub tables: Vec<TableInfo> = [],
+    pub selected_schema: Option<str> = .None,
     pub selected_table: Option<str> = .None,
     pub table_filter: str = "",
     pub target_input: str = "",
     pub row_filter: str = "",
     pub sql_text: str = "",
+    pub sql_caret: u64 = 0u64,
     pub sql_doc: ui.SharedDocument,
     pub sql_pane: ui.authority.Owner,
     pub page: PageSpec = PageSpec.default(),
@@ -72,15 +78,26 @@ pub fn AppState.new(store_path: str) -> AppState needs { std.sys.Fs } fails { Bl
         store: move store,
         sql_doc: move doc,
         sql_pane: pane,
-        grid: GridState.new(0u64, 320.0),
+        grid: GridState.new(0u64, 420.0),
         error_msg: move load_error,
     }
 }
 
 pub fn AppState.connect(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    connect_target(mut s, raw, false)
+}
+
+pub fn AppState.connect_read_only(mut s: AppState, raw: str, read_only: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    connect_target(mut s, raw, read_only)
+}
+
+priv fn connect_target(mut s: AppState, raw: str, read_only: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let parsed: Result<ConnectionSpec, BloodhoundError> = try parse_target(raw)
     match parsed {
-        .Ok(spec) => connect_spec_state(mut s, spec),
+        .Ok(spec) => {
+            let effective: ConnectionSpec = if read_only { ConnectionSpec { read_only: true, ..spec } } else { spec }
+            connect_spec_state(mut s, effective)
+        },
         .Err(e) => {
             s.error_msg = .Some("Cannot connect: ${e.message()}")
             s.status_msg = "Connection failed"
@@ -112,16 +129,21 @@ pub fn app_on(mut s: AppState, move msg: AppMsg, move cmds: ui.Cmds<AppMsg>) -> 
         AppMsg.TargetChanged(value) => { s.target_input = move value },
         AppMsg.ConnectTarget => {
             let raw: str = s.target_input.clone()
-            s.connect(raw)
+            let trimmed: str = std.text.trim(raw)
+            match s.spec.clone() {
+                .Some(existing) => {
+                    if trimmed == redact_uri(existing.target) {
+                        connect_spec_state(mut s, existing)
+                    } else {
+                        s.connect(raw)
+                    }
+                },
+                .None => s.connect(raw),
+            }
         },
         AppMsg.TableFilterChanged(value) => { s.table_filter = move value },
         AppMsg.RowFilterChanged(value) => { s.row_filter = move value },
-        AppMsg.SelectTable(table) => {
-            s.selected_table = .Some(table.name.clone())
-            s.page = PageSpec.default()
-            s.row_filter = ""
-            browse_table(mut s, table)
-        },
+        AppMsg.SelectTable(table) => select_table(mut s, table),
         AppMsg.LoadHistory(sql) => {
             set_sql(mut s, sql)
             s.status_msg = "Loaded query from history"
@@ -154,12 +176,12 @@ pub fn app_on(mut s: AppState, move msg: AppMsg, move cmds: ui.Cmds<AppMsg>) -> 
             s.error_msg = .None
         },
         AppMsg.RunQuery => run_query(mut s),
-        AppMsg.SqlInsertText(text) => {
-            let next: str = s.sql_text.clone()
-            next.push(text)
-            set_sql(mut s, next)
-        },
+        AppMsg.SqlInsertText(text) => insert_sql(mut s, text),
         AppMsg.SqlBackspace => backspace_sql(mut s),
+        AppMsg.SqlMoveLeft => move_sql_caret_left(mut s),
+        AppMsg.SqlMoveRight => move_sql_caret_right(mut s),
+        AppMsg.SqlMoveHome => set_sql_caret(mut s, 0u64),
+        AppMsg.SqlMoveEnd => set_sql_caret(mut s, s.sql_text.len()),
         AppMsg.ApplyFilter => apply_row_filter(mut s),
         AppMsg.ExportCsv => export_current(mut s, .Csv),
         AppMsg.ExportJson => export_current(mut s, .Json),
@@ -194,10 +216,10 @@ pub fn prepare_entry() -> EntryOutcome needs { std.sys.Fs, std.sys.Clock, std.sy
                     return EntryOutcome.Exit(2u8)
                 },
             }
+            state.read_only = read_only
             match target {
                 .Some(raw) => {
-                    state.connect(raw)
-                    if read_only { apply_read_only(mut state, true) }
+                    state.connect_read_only(raw, read_only)
                 },
                 .None => (),
             }
@@ -260,10 +282,6 @@ priv enum Invocation {
 }
 
 priv fn parse_invocation(args: [str]) -> Invocation fails { BloodhoundError } {
-    for a in args {
-        if a == "--help" || a == "-h" { return Invocation.Cli(CliAction.Help) }
-        if a == "--version" || a == "-V" { return Invocation.Cli(CliAction.Version) }
-    }
     let target: Option<str> = .None
     let mode: CliMode = .Gui
     let query_sql: str = ""
@@ -274,7 +292,11 @@ priv fn parse_invocation(args: [str]) -> Invocation fails { BloodhoundError } {
     let i: u64 = 0u64
     while i < args.len() {
         let arg: str = args[i].clone()
-        if arg == "--read-only" {
+        if arg == "--help" || arg == "-h" {
+            return Invocation.Cli(CliAction.Help)
+        } else if arg == "--version" || arg == "-V" {
+            return Invocation.Cli(CliAction.Version)
+        } else if arg == "--read-only" {
             read_only = true
             i += 1u64
         } else if arg == "--tables" {
@@ -420,7 +442,9 @@ priv fn exec_cli(action: CliAction) -> (u8, str, str) needs { std.sys.Fs, std.sy
         .Help => (0u8, help_text(), ""),
         .Version => (0u8, "bloodhound 0.1.0\n", ""),
         .Tables { spec, format } => {
-            let backend: ActiveBackend = try { open_backend(spec)? } catch {
+            let base: ConnectionSpec = spec.clone()
+            let tables_spec: ConnectionSpec = ConnectionSpec { read_only: true, ..base }
+            let backend: ActiveBackend = try { open_backend(tables_spec)? } catch {
                 e => return (1u8, "", "${e.message()}\n"),
             }
             let tables: Vec<TableInfo> = try { list_backend_tables(backend)? } catch {
@@ -545,11 +569,11 @@ priv fn exec_backend_sql(backend: ActiveBackend, sql: str) -> QueryResult needs 
 }
 
 priv fn exec_file_sql(src: FileSource, sql: str) -> QueryResult fails { BloodhoundError } {
-    let page: PageSpec = parse_file_select_page(sql)?
+    let page: PageSpec = parse_file_select_page(sql, src.info.name)?
     src.browse_page(page)
 }
 
-priv fn parse_file_select_page(sql: str) -> PageSpec fails { BloodhoundError } {
+priv fn parse_file_select_page(sql: str, table_name: str) -> PageSpec fails { BloodhoundError } {
     let trimmed: str = std.text.trim(sql)
     let end: u64 = trimmed.len()
     while end > 0u64 {
@@ -572,6 +596,10 @@ priv fn parse_file_select_page(sql: str) -> PageSpec fails { BloodhoundError } {
         let tok: str = tokens[i].clone()
         if tok == "from" {
             if i + 1u64 >= tokens.len() { fail BloodhoundError.Unsupported("SELECT * FROM needs a table name") }
+            let raw_ident: str = strip_ident_quotes(tokens[i + 1u64].clone())
+            if std.text.lower(raw_ident) != std.text.lower(table_name) {
+                fail BloodhoundError.NotFound("Table '${raw_ident}' was not found")
+            }
             i += 2u64
         } else if tok == "limit" {
             if i + 1u64 >= tokens.len() { fail BloodhoundError.Unsupported("LIMIT needs a number") }
@@ -586,6 +614,20 @@ priv fn parse_file_select_page(sql: str) -> PageSpec fails { BloodhoundError } {
         }
     }
     page
+}
+
+priv fn strip_ident_quotes(raw: str) -> str {
+    let n: u64 = raw.len()
+    if n >= 2u64 {
+        let first: u8 = raw.byte(0u64)
+        let last: u8 = raw.byte(n - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) || (first == 96u8 && last == 96u8) {
+            let out: str = ""
+            out.push(raw[1u64..(n - 1u64)])
+            return out
+        }
+    }
+    raw.clone()
 }
 
 priv fn parse_file_number(raw: str, keyword: str) -> u64 fails { BloodhoundError } {
@@ -644,6 +686,7 @@ priv fn connect_spec_state(mut s: AppState, spec: ConnectionSpec) needs { std.sy
     s.spec = .Some(spec.clone())
     s.backend = move backend
     s.tables = move tables
+    s.selected_schema = .None
     s.selected_table = .None
     s.columns = []
     s.read_only = ro
@@ -727,20 +770,61 @@ priv fn save_store(mut s: AppState) -> bool needs { std.sys.Fs } {
 
 priv fn set_sql(mut s: AppState, text: str) {
     s.sql_text = text.clone()
+    let n: u64 = s.sql_text.len()
+    let clamped: u64 = std.num.min<u64>(s.sql_caret, n)
+    s.sql_caret = std.text.floor_char_boundary(s.sql_text, clamped)
     let doc_text: str = s.sql_text.clone()
     let .Some(doc) = ui.SharedDocument.new(ui.key("sql-doc"), move doc_text, ui.doc.HistoryLimit {}, 2u64) else { return }
     let .Some(pane) = doc.mount(ui.key("sql-pane"), 1u64) else { return }
+    let _ = doc.position(pane, 0u64, ui.doc.Selection { anchor: s.sql_caret, caret: s.sql_caret }, 0.0)
     s.sql_doc = move doc
     s.sql_pane = pane
+}
+
+priv fn set_sql_caret(mut s: AppState, at: u64) {
+    let n: u64 = s.sql_text.len()
+    s.sql_caret = std.text.floor_char_boundary(s.sql_text, std.num.min<u64>(at, n))
+    let _ = s.sql_doc.position(s.sql_pane, 0u64, ui.doc.Selection { anchor: s.sql_caret, caret: s.sql_caret }, 0.0)
+}
+
+priv fn insert_sql(mut s: AppState, text: str) {
+    let current: str = s.sql_text.clone()
+    let n: u64 = current.len()
+    let caret: u64 = std.text.floor_char_boundary(current, std.num.min<u64>(s.sql_caret, n))
+    let next: str = ""
+    next.push(current[0u64..caret])
+    next.push(text)
+    next.push(current[caret..n])
+    s.sql_caret = caret + text.len()
+    set_sql(mut s, next)
+}
+
+priv fn move_sql_caret_left(mut s: AppState) {
+    let n: u64 = s.sql_text.len()
+    let caret: u64 = std.text.floor_char_boundary(s.sql_text, std.num.min<u64>(s.sql_caret, n))
+    if caret == 0u64 { return }
+    set_sql_caret(mut s, std.text.floor_char_boundary(s.sql_text, caret - 1u64))
+}
+
+priv fn move_sql_caret_right(mut s: AppState) {
+    let n: u64 = s.sql_text.len()
+    let caret: u64 = std.text.floor_char_boundary(s.sql_text, std.num.min<u64>(s.sql_caret, n))
+    if caret >= n { return }
+    let decoded: std.text.Decoded = std.text.decode_char(s.sql_text, caret)
+    let step: u64 = if decoded.len == 0u64 { 1u64 } else { decoded.len }
+    set_sql_caret(mut s, caret + step)
 }
 
 priv fn backspace_sql(mut s: AppState) {
     let current: str = s.sql_text.clone()
     let n: u64 = current.len()
-    if n == 0u64 { return }
-    let cut: u64 = std.text.floor_char_boundary(current, n - 1u64)
+    let caret: u64 = std.text.floor_char_boundary(current, std.num.min<u64>(s.sql_caret, n))
+    if caret == 0u64 { return }
+    let cut: u64 = std.text.floor_char_boundary(current, caret - 1u64)
     let next: str = ""
     next.push(current[0u64..cut])
+    next.push(current[caret..n])
+    s.sql_caret = cut
     set_sql(mut s, next)
 }
 
@@ -765,6 +849,9 @@ priv fn run_query(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Ne
     s.browsing = false
     s.page = PageSpec.default()
     s.row_filter = ""
+    s.selected_schema = .None
+    s.selected_table = .None
+    s.columns = res.columns.clone()
     s.grid.sync_result(res)
     s.result = move res
     s.status_msg = "Query finished: ${rows} rows in ${elapsed} ms"
@@ -780,14 +867,27 @@ priv fn run_query(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Ne
     }
 }
 
-priv fn browse_table(mut s: AppState, table: TableInfo) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+priv fn select_table(mut s: AppState, table: TableInfo) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if table.kind is .Index {
+        s.status_msg = "Index ${table.name} does not store rows"
+        s.error_msg = .None
+        return
+    }
+    let next_page: PageSpec = PageSpec.default()
+    if browse_table_page(mut s, table, next_page) {
+        s.page = next_page
+        s.row_filter = ""
+    }
+}
+
+priv fn browse_table_page(mut s: AppState, table: TableInfo, page: PageSpec) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let res: QueryResult = try {
-        browse_backend(s.backend, table, s.page)?
+        browse_backend(s.backend, table, page)?
     } catch {
         e => {
             s.error_msg = .Some(e.message())
             s.status_msg = "Could not load rows"
-            return
+            return false
         },
     }
     let cols: Vec<ColumnInfo> = try {
@@ -796,9 +896,10 @@ priv fn browse_table(mut s: AppState, table: TableInfo) needs { std.sys.Fs, std.
         e => {
             s.error_msg = .Some(e.message())
             s.status_msg = "Could not inspect columns"
-            return
+            return false
         },
     }
+    s.selected_schema = .Some(table.schema.clone())
     s.selected_table = .Some(table.name.clone())
     s.browsing = true
     s.columns = move cols
@@ -806,24 +907,28 @@ priv fn browse_table(mut s: AppState, table: TableInfo) needs { std.sys.Fs, std.
     s.result = move res
     s.status_msg = "Browsing ${table.qualified_name()} · ${s.result.row_count()} rows"
     s.error_msg = .None
+    true
 }
 
 priv fn refresh_browse(mut s: AppState) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     if !s.browsing { return false }
-    let found: Option<TableInfo> = find_table(s.tables, s.selected_table)
+    let found: Option<TableInfo> = find_table(s.tables, s.selected_schema, s.selected_table)
     match found {
-        .Some(table) => {
-            browse_table(mut s, table)
-            true
-        },
+        .Some(table) => browse_table_page(mut s, table, s.page),
         .None => false,
     }
 }
 
-priv fn find_table(tables: Vec<TableInfo>, name: Option<str>) -> Option<TableInfo> {
+priv fn find_table(tables: Vec<TableInfo>, schema: Option<str>, name: Option<str>) -> Option<TableInfo> {
     let .Some(target) = name else { return .None }
+    let require_schema: bool = schema.is_some()
+    let wanted: str = match schema {
+        .Some(sch) => sch.clone(),
+        .None => "",
+    }
     for t in tables {
         if t.name == target {
+            if require_schema && t.schema != wanted { continue }
             return .Some(TableInfo {
                 schema: t.schema.clone(),
                 name: t.name.clone(),
@@ -993,6 +1098,10 @@ priv fn editor_input(move e: ui.InputEvent) -> ui.Reply<AppMsg> {
         .Key { key: .Space, .. } => .Send(AppMsg.SqlInsertText(" ")),
         .Key { key: .Tab, .. } => .Send(AppMsg.SqlInsertText("  ")),
         .Key { key: .Backspace, .. } => .Send(AppMsg.SqlBackspace),
+        .Key { key: .Left, .. } => .Send(AppMsg.SqlMoveLeft),
+        .Key { key: .Right, .. } => .Send(AppMsg.SqlMoveRight),
+        .Key { key: .Home, .. } => .Send(AppMsg.SqlMoveHome),
+        .Key { key: .End, .. } => .Send(AppMsg.SqlMoveEnd),
         .Text { text } => .Send(AppMsg.SqlInsertText(text.clone())),
         _ => .Pass,
     }
@@ -1098,11 +1207,21 @@ priv fn draw_sidebar(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
             border: .Some(palette.border)
         })
     }, |mut v| {
+        let field_st: ui.StyleId = v.style(ui.Style {
+            bg: .Some(palette.editor_bg),
+            color: .Some(palette.text),
+            border_w: 1.0,
+            border: .Some(palette.border),
+            pad: ui.Insets.xy(8.0, 5.0),
+            radius: 4.0,
+            font: ui_font(12.0, ui.FACE_REGULAR)
+        })
+        let field_spec: ui.FieldSpec = ui.FieldSpec { style: field_st, h: .Fixed { pt: 30.0 } }
         v.text_box("connection_heading", "Connection", .Fill, .Hug, v.style(ui.Style {
             color: .Some(palette.text_muted),
             font: ui_font(11.0, ui.FACE_SEMIBOLD)
         }))
-        v.field("target_input", "Path or postgres:// URI...", s.target_input, ui.FieldSpec {}, |move text| AppMsg.TargetChanged(move text))
+        v.field("target_input", "Path or postgres:// URI...", s.target_input, field_spec, |move text| AppMsg.TargetChanged(move text))
         v.row("connect_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
             v.button_styled("connect_btn", "Connect", v.style(ui.Style {
                 bg: .Some(palette.accent_soft),
@@ -1206,7 +1325,7 @@ priv fn draw_sidebar(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
             color: .Some(palette.text_muted),
             font: ui_font(11.0, ui.FACE_SEMIBOLD)
         }))
-        v.field("table_filter", "Filter tables...", s.table_filter, ui.FieldSpec {}, |move text| AppMsg.TableFilterChanged(move text))
+        v.field("table_filter", "Filter tables...", s.table_filter, field_spec, |move text| AppMsg.TableFilterChanged(move text))
         let filtered: Vec<TableInfo> = filtered_tables(s.tables, s.table_filter)
         if filtered.len() == 0u64 {
             let empty_text: str = if s.tables.len() == 0u64 { "Connect to a source to list tables" } else { "No tables match the filter" }
@@ -1234,13 +1353,19 @@ priv fn draw_sidebar(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
                 font: tabular_font(12.0)
             })
             v.col("tables_list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-                let selected_name: Option<str> = s.selected_table.clone()
+                let has_name: bool = s.selected_table.is_some()
+                let selected_name: str = match s.selected_table.clone() {
+                    .Some(name) => name,
+                    .None => "",
+                }
+                let has_schema: bool = s.selected_schema.is_some()
+                let selected_schema: str = match s.selected_schema.clone() {
+                    .Some(sch) => sch,
+                    .None => "",
+                }
                 for i in 0..filtered.len() {
                     let .Some(t) = filtered.get_view(i) else { break }
-                    let is_sel: bool = match selected_name {
-                        .Some(name) => name == t.name,
-                        .None => false,
-                    }
+                    let is_sel: bool = has_name && selected_name == t.name && (!has_schema || selected_schema == t.schema)
                     let style_id: ui.StyleId = if is_sel { sel_st } else { row_st }
                     let row_table: TableInfo = TableInfo {
                         schema: t.schema.clone(),
@@ -1393,7 +1518,17 @@ priv fn draw_results_pane(mut v: ui.View<AppMsg>, s: AppState, palette: Palette)
                 border: .Some(palette.border)
             })
         }, |mut v| {
-            v.field("row_filter", "WHERE / row filter...", s.row_filter, ui.FieldSpec {}, |move text| AppMsg.RowFilterChanged(move text))
+            let field_st: ui.StyleId = v.style(ui.Style {
+                bg: .Some(palette.editor_bg),
+                color: .Some(palette.text),
+                border_w: 1.0,
+                border: .Some(palette.border),
+                pad: ui.Insets.xy(8.0, 5.0),
+                radius: 4.0,
+                font: ui_font(12.0, ui.FACE_REGULAR)
+            })
+            let field_spec: ui.FieldSpec = ui.FieldSpec { style: field_st, h: .Fixed { pt: 30.0 } }
+            v.field("row_filter", "WHERE / row filter...", s.row_filter, field_spec, |move text| AppMsg.RowFilterChanged(move text))
             v.button_styled("apply_filter", "Apply", v.style(ui.Style {
                 bg: .Some(palette.panel_bg),
                 hover_bg: .Some(palette.row_hover_bg),

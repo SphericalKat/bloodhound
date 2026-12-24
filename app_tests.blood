@@ -85,6 +85,61 @@ test "CLI help and version exit zero with plain English output" {
     }
 }
 
+test "CLI --tables on a missing SQLite file fails without creating it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let args: Vec<str> = ["/missing.db", "--tables"]
+        let (code, out, err) = run_cli(args.view_of())
+        assert code == 1u8
+        assert out.len() == 0u64
+        assert err.len() > 0u64
+        assert !err.contains("!")
+        let exists: bool = std.sys.Fs.exists("/missing.db")?
+        assert !exists
+    }
+}
+
+test "CLI --query runs flag-like SQL instead of treating it as a mode flag" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        at_seed_shop_db()?
+
+        let version_sql: Vec<str> = ["/shop.db", "--query", "SELECT '--version' AS v", "--format", "json"]
+        let (vcode, vout, verr) = run_cli(version_sql.view_of())
+        assert vcode == 0u8
+        assert verr.len() == 0u64
+        assert !vout.contains("bloodhound 0.1.0")
+        assert vout.contains("--version")
+        assert vout.contains("\"v\"")
+
+        let bogus_help: Vec<str> = ["--bogus", "--help"]
+        let (bcode, bout, berr) = run_cli(bogus_help.view_of())
+        assert bcode == 2u8
+        assert bout.len() == 0u64
+        assert berr.contains("Unknown option: --bogus")
+        assert !berr.contains("!")
+    }
+}
+
+test "flat-file SELECT validates the FROM table name" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let csv_bytes: Vec<u8> = std.bytes.of_str("id,name\n1,Ada\n2,Grace\n")
+        std.sys.Fs.write("/people.csv", csv_bytes)?
+
+        let wrong_args: Vec<str> = ["/people.csv", "--query", "SELECT * FROM wrong_table", "--format", "json"]
+        let (wcode, wout, werr) = run_cli(wrong_args.view_of())
+        assert wcode == 1u8
+        assert wout.len() == 0u64
+        assert werr.contains("wrong_table")
+        assert !werr.contains("!")
+
+        let quoted_args: Vec<str> = ["/people.csv", "--query", "SELECT * FROM \"people\" LIMIT 1", "--format", "json"]
+        let (qcode, qout, qerr) = run_cli(quoted_args.view_of())
+        assert qcode == 0u8
+        assert qerr.len() == 0u64
+        assert qout.contains("Ada")
+        assert !qout.contains("Grace")
+    }
+}
+
 test "CLI unknown flags and missing values exit with code two and a clear message" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
         let bogus_args: Vec<str> = ["--bogus"]
@@ -284,6 +339,159 @@ test "activating toggle_theme switches from dark to light and renders a frame" {
         assert sh.presented > before
         assert state.status_msg == "Theme: Light"
         assert state.error_msg.is_none()
+    }
+}
+
+test "re-triggering ConnectTarget reuses the active spec instead of re-parsing the redacted URI" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let state = at_connected_app()?
+        let w = ui.Scene.open<AppMsg>(256u64, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+
+        let sqlite_spec = ConnectionSpec {
+            kind: .Sqlite,
+            name: "custom-items",
+            target: "/ui_test.db",
+            password: "s3cr3t!",
+            read_only: true,
+        }
+        state.spec = .Some(sqlite_spec.clone())
+        state.target_input = redact_uri(sqlite_spec.target)
+        ui.dispatch_with(mut w, mut state, AppMsg.ConnectTarget, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        assert state.error_msg.is_none()
+        assert state.read_only
+        match state.spec.clone() {
+            .Some(kept) => {
+                assert kept == sqlite_spec
+                assert kept.password == "s3cr3t!"
+                assert kept.read_only
+            },
+            .None => assert false,
+        }
+
+        let pg_spec = ConnectionSpec {
+            kind: .Postgres,
+            name: "prod",
+            target: "postgres://alice:s3cr3t!@127.0.0.1:5432/app",
+            host: "127.0.0.1",
+            port: 0u16,
+            user: "alice",
+            password: "s3cr3t!",
+            database: "app",
+            read_only: false,
+        }
+        state.spec = .Some(pg_spec.clone())
+        state.target_input = redact_uri(pg_spec.target)
+        assert state.target_input.contains("<REDACTED>")
+        ui.dispatch_with(mut w, mut state, AppMsg.ConnectTarget, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        match state.error_msg.clone() {
+            .Some(msg) => {
+                assert msg.contains("invalid port: 0")
+                assert !msg.contains("s3cr3t")
+            },
+            .None => assert false,
+        }
+        match state.spec.clone() {
+            .Some(kept) => {
+                assert kept == pg_spec
+                assert kept.password == "s3cr3t!"
+                assert !kept.password.contains("REDACTED")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "SQL editor insertion, caret moves, and backspace track multi-byte UTF-8" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let state = AppState.new("/cfg/store.json")?
+        let w = ui.Scene.open<AppMsg>(256u64, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlInsertText("SELECT 'é'"), app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_text == "SELECT 'é'"
+        assert state.sql_caret == 11u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlInsertText("😀"), app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_text == "SELECT 'é'😀"
+        assert state.sql_caret == 15u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlMoveLeft, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_caret == 11u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlInsertText("x"), app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_text == "SELECT 'é'x😀"
+        assert state.sql_caret == 12u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlBackspace, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_text == "SELECT 'é'😀"
+        assert state.sql_caret == 11u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlMoveEnd, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_caret == 15u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlBackspace, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_text == "SELECT 'é'"
+        assert state.sql_caret == 11u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlBackspace, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_text == "SELECT 'é"
+        assert state.sql_caret == 10u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlBackspace, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_text == "SELECT '"
+        assert state.sql_caret == 8u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlMoveHome, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_caret == 0u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlMoveLeft, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_caret == 0u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlMoveRight, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_caret == 1u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlMoveEnd, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_caret == 8u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlMoveRight, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_caret == 8u64
     }
 }
 
