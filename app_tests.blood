@@ -1,0 +1,598 @@
+namespace bloodhound
+
+@derive(std.Json)
+priv struct AtExportRow {
+    id: i64,
+    name: str,
+}
+
+priv fn at_seed_db() -> () needs { std.sys.Fs, std.sys.Clock } fails { BloodhoundError } {
+    let src = SqliteSource.open(ConnectionSpec.sqlite("/ui_test.db", false))?
+    let _ = src.exec_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL);")?
+    let _ = src.exec_sql("INSERT INTO items (id, name, price) VALUES (1, 'Ada', 1.5), (2, 'Grace', 2.25), (3, 'Linus', 3.0)")?
+}
+
+priv fn at_connected_app() -> AppState needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
+    at_seed_db()?
+    let state = AppState.new("/cfg/store.json")?
+    state.connect("/ui_test.db")
+    state
+}
+
+priv fn at_root() -> ui.Id { ui.Id.root().child("app_root") }
+
+priv fn at_toolbar_btn(name: str) -> ui.Id { at_root().child("toolbar").child(name) }
+
+priv fn at_sidebar() -> ui.Id { at_root().child("main_row").child("sidebar") }
+
+priv fn at_table_row(i: u64) -> ui.Id { at_sidebar().child("tables_list").index(i) }
+
+priv fn at_run_button() -> ui.Id { at_root().child("main_row").child("main_content").child("editor_pane").child("editor_header").child("run_query") }
+
+priv fn at_opt_is(o: Option<str>, want: str) -> bool {
+    match o {
+        .Some(v) => v == want,
+        .None => false,
+    }
+}
+
+priv fn at_last_export(s: AppState) -> str {
+    match s.last_export.clone() {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+priv fn at_seed_shop_db() -> () needs { std.sys.Fs, std.sys.Clock } fails { BloodhoundError } {
+    let src = SqliteSource.open(ConnectionSpec.sqlite("/shop.db", false))?
+    let _ = src.exec_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL); CREATE TABLE tags (id INTEGER PRIMARY KEY, label TEXT);")?
+    let _ = src.exec_sql("INSERT INTO items (id, name, price) VALUES (1, 'Apple', 1.5), (2, 'Banana', 0.75), (3, 'Cherry', 4.0)")?
+    let _ = src.exec_sql("INSERT INTO tags (id, label) VALUES (1, 'fruit')")?
+}
+
+test "CLI help and version exit zero with plain English output" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let help_args: Vec<str> = ["--help"]
+        let (hcode, hout, herr) = run_cli(help_args.view_of())
+        assert hcode == 0u8
+        assert herr.len() == 0u64
+        assert hout.contains("Bloodhound")
+        assert hout.contains("Usage:")
+        assert hout.contains("--query")
+        assert hout.contains("--tables")
+        assert !hout.contains("!") && !herr.contains("!")
+
+        let short_help: Vec<str> = ["-h"]
+        let (scode, sout, serr) = run_cli(short_help.view_of())
+        assert scode == 0u8
+        assert serr.len() == 0u64
+        assert sout.contains("Usage:")
+        assert !sout.contains("!")
+
+        let ver_args: Vec<str> = ["--version"]
+        let (vcode, vout, verr) = run_cli(ver_args.view_of())
+        assert vcode == 0u8
+        assert verr.len() == 0u64
+        assert vout == "bloodhound 0.1.0\n"
+        assert !vout.contains("!")
+
+        let short_ver: Vec<str> = ["-V"]
+        let (svcode, svout, sverr) = run_cli(short_ver.view_of())
+        assert svcode == 0u8
+        assert sverr.len() == 0u64
+        assert svout == "bloodhound 0.1.0\n"
+        assert !svout.contains("!")
+    }
+}
+
+test "CLI --tables on a missing SQLite file fails without creating it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let args: Vec<str> = ["/missing.db", "--tables"]
+        let (code, out, err) = run_cli(args.view_of())
+        assert code == 1u8
+        assert out.len() == 0u64
+        assert err.len() > 0u64
+        assert !err.contains("!")
+        let exists: bool = std.sys.Fs.exists("/missing.db")?
+        assert !exists
+    }
+}
+
+test "CLI --query runs flag-like SQL instead of treating it as a mode flag" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        at_seed_shop_db()?
+
+        let version_sql: Vec<str> = ["/shop.db", "--query", "SELECT '--version' AS v", "--format", "json"]
+        let (vcode, vout, verr) = run_cli(version_sql.view_of())
+        assert vcode == 0u8
+        assert verr.len() == 0u64
+        assert !vout.contains("bloodhound 0.1.0")
+        assert vout.contains("--version")
+        assert vout.contains("\"v\"")
+
+        let bogus_help: Vec<str> = ["--bogus", "--help"]
+        let (bcode, bout, berr) = run_cli(bogus_help.view_of())
+        assert bcode == 2u8
+        assert bout.len() == 0u64
+        assert berr.contains("Unknown option: --bogus")
+        assert !berr.contains("!")
+    }
+}
+
+test "flat-file SELECT validates the FROM table name" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let csv_bytes: Vec<u8> = std.bytes.of_str("id,name\n1,Ada\n2,Grace\n")
+        std.sys.Fs.write("/people.csv", csv_bytes)?
+
+        let wrong_args: Vec<str> = ["/people.csv", "--query", "SELECT * FROM wrong_table", "--format", "json"]
+        let (wcode, wout, werr) = run_cli(wrong_args.view_of())
+        assert wcode == 1u8
+        assert wout.len() == 0u64
+        assert werr.contains("wrong_table")
+        assert !werr.contains("!")
+
+        let quoted_args: Vec<str> = ["/people.csv", "--query", "SELECT * FROM \"people\" LIMIT 1", "--format", "json"]
+        let (qcode, qout, qerr) = run_cli(quoted_args.view_of())
+        assert qcode == 0u8
+        assert qerr.len() == 0u64
+        assert qout.contains("Ada")
+        assert !qout.contains("Grace")
+    }
+}
+
+test "CLI unknown flags and missing values exit with code two and a clear message" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let bogus_args: Vec<str> = ["--bogus"]
+        let (code, out, err) = run_cli(bogus_args.view_of())
+        assert code == 2u8
+        assert out.len() == 0u64
+        assert err.contains("Unknown option: --bogus")
+        assert !err.contains("!")
+
+        let missing_args: Vec<str> = ["/shop.db", "--query"]
+        let (mcode, mout, merr) = run_cli(missing_args.view_of())
+        assert mcode == 2u8
+        assert mout.len() == 0u64
+        assert merr.contains("--query needs an SQL statement")
+        assert !merr.contains("!")
+
+        let format_args: Vec<str> = ["/shop.db", "--tables", "--format", "yaml"]
+        let (fcode, fout, ferr) = run_cli(format_args.view_of())
+        assert fcode == 2u8
+        assert fout.len() == 0u64
+        assert ferr.contains("Unknown format 'yaml'")
+        assert !ferr.contains("!")
+    }
+}
+
+test "CLI lists tables and runs SQLite queries in JSON, CSV, and table formats" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        at_seed_shop_db()?
+
+        let tables_args: Vec<str> = ["/shop.db", "--tables", "--format", "json"]
+        let (tcode, tout, terr) = run_cli(tables_args.view_of())
+        assert tcode == 0u8
+        assert terr.len() == 0u64
+        assert tout.contains("\"schema\"")
+        assert tout.contains("\"name\"")
+        assert tout.contains("\"items\"")
+        assert tout.contains("\"tags\"")
+        assert tout.contains("\"table\"")
+
+        let json_args: Vec<str> = ["/shop.db", "--query", "SELECT id, name FROM items ORDER BY id", "--format", "json"]
+        let (jcode, jout, jerr) = run_cli(json_args.view_of())
+        assert jcode == 0u8
+        assert jerr.len() == 0u64
+        assert jout.contains("\"id\"")
+        assert jout.contains("\"name\"")
+        assert jout.contains("Apple")
+        assert jout.contains("Banana")
+        assert jout.contains("Cherry")
+        let json_rows: Vec<AtExportRow> = std.json.decode<Vec<AtExportRow>>(jout)?
+        assert json_rows.len() == 3u64
+        assert json_rows[0].id == 1i64 && json_rows[0].name == "Apple"
+        assert json_rows[1].id == 2i64 && json_rows[1].name == "Banana"
+        assert json_rows[2].id == 3i64 && json_rows[2].name == "Cherry"
+
+        let csv_args: Vec<str> = ["/shop.db", "--query", "SELECT id, name FROM items ORDER BY id", "--format", "csv"]
+        let (ccode, cout, cerr) = run_cli(csv_args.view_of())
+        assert ccode == 0u8
+        assert cerr.len() == 0u64
+        assert cout == "id,name\n1,Apple\n2,Banana\n3,Cherry\n"
+
+        let table_args: Vec<str> = ["/shop.db", "--query", "SELECT id, name FROM items ORDER BY id", "--format", "table"]
+        let (bcode, bout, berr) = run_cli(table_args.view_of())
+        assert bcode == 0u8
+        assert berr.len() == 0u64
+        assert bout.contains("id")
+        assert bout.contains("name")
+        assert bout.contains("Apple")
+        assert bout.contains("Banana")
+        assert bout.contains("Cherry")
+        assert bout.contains(" | ")
+        assert bout.contains("---")
+    }
+}
+
+test "CLI read-only queries reject writes and leave rows intact" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        at_seed_shop_db()?
+
+        let delete_args: Vec<str> = ["/shop.db", "--read-only", "--query", "DELETE FROM items"]
+        let (dcode, dout, derr) = run_cli(delete_args.view_of())
+        assert dcode != 0u8
+        assert dout.len() == 0u64
+        assert derr.len() > 0u64
+        assert !derr.contains("!")
+
+        let check_args: Vec<str> = ["/shop.db", "--query", "SELECT COUNT(*) AS n FROM items", "--format", "json"]
+        let (ccode, cout, cerr) = run_cli(check_args.view_of())
+        assert ccode == 0u8
+        assert cerr.len() == 0u64
+        assert cout.contains("\"n\"")
+        assert cout.contains("3")
+
+        let src = SqliteSource.open(ConnectionSpec.sqlite("/shop.db", false))?
+        let res = src.exec_sql("SELECT COUNT(*) AS n FROM items")?
+        assert res.rows.len() == 1u64
+        assert res.rows[0].cells[0].display_text() == "3"
+    }
+}
+
+test "CLI lists and queries CSV files in MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let csv_bytes: Vec<u8> = std.bytes.of_str("id,name\n1,Ada\n2,Grace\n")
+        std.sys.Fs.write("/people.csv", csv_bytes)?
+
+        let tables_args: Vec<str> = ["/people.csv", "--tables", "--format", "json"]
+        let (tcode, tout, terr) = run_cli(tables_args.view_of())
+        assert tcode == 0u8
+        assert terr.len() == 0u64
+        assert tout.contains("\"people\"")
+        assert tout.contains("\"file\"")
+
+        let query_args: Vec<str> = ["/people.csv", "--query", "SELECT *", "--format", "json"]
+        let (qcode, qout, qerr) = run_cli(query_args.view_of())
+        assert qcode == 0u8
+        assert qerr.len() == 0u64
+        assert qout.contains("Ada")
+        assert qout.contains("Grace")
+
+        let browse_args: Vec<str> = ["/people.csv", "--browse", "--format", "csv"]
+        let (bcode, bout, berr) = run_cli(browse_args.view_of())
+        assert bcode == 0u8
+        assert berr.len() == 0u64
+        assert bout == "id,name\n1,Ada\n2,Grace\n"
+
+        let bad_args: Vec<str> = ["/people.csv", "--query", "SELECT id FROM people", "--format", "json"]
+        let (xcode, xout, xerr) = run_cli(bad_args.view_of())
+        assert xcode != 0u8
+        assert xout.len() == 0u64
+        assert xerr.contains("SELECT *")
+        assert !xerr.contains("!")
+    }
+}
+
+test "app renders pre-connected SQLite state through Scene and FakeShell" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let state = at_connected_app()?
+        assert state.tables.len() == 1u64
+        assert state.tables[0].name == "items"
+        assert state.error_msg.is_none()
+        assert state.theme_mode is .Dark
+        let w = ui.Scene.open<AppMsg>(256u64, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        assert sh.presented >= 1u64
+        assert w.control(at_toolbar_btn("toggle_theme")) is .Some(_)
+        assert w.control(at_toolbar_btn("export_csv")) is .Some(_)
+        assert w.control(at_toolbar_btn("export_json")) is .Some(_)
+        assert w.control(at_table_row(0u64)) is .Some(_)
+        assert w.control(at_run_button()) is .Some(_)
+    }
+}
+
+test "selecting a table in the sidebar loads rows into the result grid" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let state = at_connected_app()?
+        let w = ui.Scene.open<AppMsg>(256u64, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        let before: u64 = sh.presented
+        assert w.control(at_table_row(0u64)) is .Some(_)
+
+        w.input_with(mut state, ui.Input.Activate { id: at_table_row(0u64) }, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        assert sh.presented > before
+        assert at_opt_is(state.selected_table, "items")
+        assert state.browsing
+        assert state.error_msg.is_none()
+        assert state.result.rows.len() == 3u64
+        assert state.result.columns.len() == 3u64
+        assert state.result.columns[0].name == "id"
+        assert state.result.columns[1].name == "name"
+        assert state.result.rows[0].cells[1].display_text() == "Ada"
+        assert state.result.rows[1].cells[1].display_text() == "Grace"
+        assert state.result.rows[2].cells[1].display_text() == "Linus"
+        assert state.columns.len() == 3u64
+        assert state.status_msg.contains("Browsing main.items")
+    }
+}
+
+test "activating toggle_theme switches from dark to light and renders a frame" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let state = at_connected_app()?
+        assert state.theme_mode is .Dark
+        let w = ui.Scene.open<AppMsg>(256u64, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        let before: u64 = sh.presented
+        assert w.control(at_toolbar_btn("toggle_theme")) is .Some(_)
+
+        w.input_with(mut state, ui.Input.Activate { id: at_toolbar_btn("toggle_theme") }, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        assert state.theme_mode is .Light
+        assert sh.presented > before
+        assert state.status_msg == "Theme: Light"
+        assert state.error_msg.is_none()
+    }
+}
+
+test "re-triggering ConnectTarget reuses the active spec instead of re-parsing the redacted URI" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let state = at_connected_app()?
+        let w = ui.Scene.open<AppMsg>(256u64, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+
+        let sqlite_spec = ConnectionSpec {
+            kind: .Sqlite,
+            name: "custom-items",
+            target: "/ui_test.db",
+            password: "s3cr3t!",
+            read_only: true,
+        }
+        state.spec = .Some(sqlite_spec.clone())
+        state.target_input = redact_uri(sqlite_spec.target)
+        ui.dispatch_with(mut w, mut state, AppMsg.ConnectTarget, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        assert state.error_msg.is_none()
+        assert state.read_only
+        match state.spec.clone() {
+            .Some(kept) => {
+                assert kept == sqlite_spec
+                assert kept.password == "s3cr3t!"
+                assert kept.read_only
+            },
+            .None => assert false,
+        }
+
+        let pg_spec = ConnectionSpec {
+            kind: .Postgres,
+            name: "prod",
+            target: "postgres://alice:s3cr3t!@127.0.0.1:5432/app",
+            host: "127.0.0.1",
+            port: 0u16,
+            user: "alice",
+            password: "s3cr3t!",
+            database: "app",
+            read_only: false,
+        }
+        state.spec = .Some(pg_spec.clone())
+        state.target_input = redact_uri(pg_spec.target)
+        assert state.target_input.contains("<REDACTED>")
+        ui.dispatch_with(mut w, mut state, AppMsg.ConnectTarget, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        match state.error_msg.clone() {
+            .Some(msg) => {
+                assert msg.contains("invalid port: 0")
+                assert !msg.contains("s3cr3t")
+            },
+            .None => assert false,
+        }
+        match state.spec.clone() {
+            .Some(kept) => {
+                assert kept == pg_spec
+                assert kept.password == "s3cr3t!"
+                assert !kept.password.contains("REDACTED")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "SQL editor insertion, caret moves, and backspace track multi-byte UTF-8" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let state = AppState.new("/cfg/store.json")?
+        let w = ui.Scene.open<AppMsg>(256u64, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlInsertText("SELECT 'é'"), app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_text == "SELECT 'é'"
+        assert state.sql_caret == 11u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlInsertText("😀"), app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_text == "SELECT 'é'😀"
+        assert state.sql_caret == 15u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlMoveLeft, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_caret == 11u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlInsertText("x"), app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_text == "SELECT 'é'x😀"
+        assert state.sql_caret == 12u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlBackspace, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_text == "SELECT 'é'😀"
+        assert state.sql_caret == 11u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlMoveEnd, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_caret == 15u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlBackspace, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_text == "SELECT 'é'"
+        assert state.sql_caret == 11u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlBackspace, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_text == "SELECT 'é"
+        assert state.sql_caret == 10u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlBackspace, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_text == "SELECT '"
+        assert state.sql_caret == 8u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlMoveHome, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_caret == 0u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlMoveLeft, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_caret == 0u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlMoveRight, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_caret == 1u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlMoveEnd, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_caret == 8u64
+
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlMoveRight, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        assert state.sql_caret == 8u64
+    }
+}
+
+test "running SQL updates results and records redacted history" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let state = at_connected_app()?
+        let pg_spec = ConnectionSpec {
+            kind: .Postgres,
+            name: "prod",
+            target: "postgres://alice:s3cr3t!@db.local:5432/app",
+            host: "db.local",
+            port: 5432u16,
+            user: "alice",
+            password: "s3cr3t!",
+            database: "app",
+            read_only: false,
+        }
+        state.spec = .Some(pg_spec.clone())
+        let w = ui.Scene.open<AppMsg>(256u64, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+
+        let sql: str = "SELECT id, name FROM items ORDER BY id DESC"
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlInsertText(sql.clone()), app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        assert state.sql_text == sql
+        assert w.control(at_run_button()) is .Some(_)
+
+        w.input_with(mut state, ui.Input.Activate { id: at_run_button() }, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        assert state.error_msg.is_none()
+        assert state.result.columns.len() == 2u64
+        assert state.result.columns[0].name == "id"
+        assert state.result.columns[1].name == "name"
+        assert state.result.rows.len() == 3u64
+        assert state.result.rows[0].cells[1].display_text() == "Linus"
+        assert state.result.rows[1].cells[1].display_text() == "Grace"
+        assert state.result.rows[2].cells[1].display_text() == "Ada"
+        assert state.status_msg.contains("Query finished: 3 rows")
+
+        assert state.store.data.history.len() == 1u64
+        assert state.store.data.history[0].sql == sql
+        assert state.store.data.history[0].row_count == 3u64
+        assert state.store.data.history[0].target_display == display_connection(pg_spec)
+        assert !state.store.data.history[0].target_display.contains("s3cr3t!")
+        assert !state.store.data.history[0].target_display.contains("s3cr3t")
+
+        let saved: str = std.sys.Fs.read_text("/cfg/store.json")?
+        assert saved.contains(sql)
+        assert !saved.contains("s3cr3t")
+    }
+}
+
+test "export_csv and export_json actions emit valid output for the active result" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let state = at_connected_app()?
+        let w = ui.Scene.open<AppMsg>(256u64, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+
+        let sql: str = "SELECT id, name FROM items ORDER BY id"
+        ui.dispatch_with(mut w, mut state, AppMsg.SqlInsertText(sql), app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        ui.dispatch_with(mut w, mut state, AppMsg.RunQuery, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        assert state.result.rows.len() == 3u64
+
+        w.input_with(mut state, ui.Input.Activate { id: at_toolbar_btn("export_csv") }, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        let csv_out: str = at_last_export(state)
+        assert csv_out == "id,name\n1,Ada\n2,Grace\n3,Linus\n"
+        let csv_file: str = std.sys.Fs.read_text("bloodhound-export.csv")?
+        assert csv_file == csv_out
+        assert state.status_msg.contains("bloodhound-export.csv")
+        assert state.error_msg.is_none()
+
+        w.input_with(mut state, ui.Input.Activate { id: at_toolbar_btn("export_json") }, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+            app_on(mut s, move msg, move cmds)
+        })
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        let json_out: str = at_last_export(state)
+        assert json_out.contains("Ada")
+        assert json_out.contains("Grace")
+        assert json_out.contains("Linus")
+        let rows: Vec<AtExportRow> = std.json.decode<Vec<AtExportRow>>(json_out)?
+        assert rows.len() == 3u64
+        assert rows[0].id == 1i64 && rows[0].name == "Ada"
+        assert rows[1].id == 2i64 && rows[1].name == "Grace"
+        assert rows[2].id == 3i64 && rows[2].name == "Linus"
+        let json_file: str = std.sys.Fs.read_text("bloodhound-export.json")?
+        assert json_file == json_out
+        assert state.status_msg.contains("bloodhound-export.json")
+        assert state.error_msg.is_none()
+    }
+}

@@ -1,0 +1,1545 @@
+namespace bloodhound
+
+pub enum ActiveBackend {
+    None,
+    Sqlite(SqliteSource),
+    Postgres(PgSource),
+    File(FileSource),
+}
+
+pub enum AppMsg {
+    TargetChanged(str),
+    ConnectTarget,
+    TableFilterChanged(str),
+    RowFilterChanged(str),
+    SelectTable(TableInfo),
+    LoadHistory(str),
+    ClearHistory,
+    ConnectProfile(SavedProfile),
+    SaveProfile,
+    RemoveProfile(str),
+    ToggleReadOnly,
+    ToggleTheme,
+    RunQuery,
+    SqlInsertText(str),
+    SqlBackspace,
+    SqlMoveLeft,
+    SqlMoveRight,
+    SqlMoveHome,
+    SqlMoveEnd,
+    ApplyFilter,
+    ExportCsv,
+    ExportJson,
+    Grid(GridEvent),
+}
+
+pub struct AppState {
+    pub store: ProfileStore,
+    pub spec: Option<ConnectionSpec> = .None,
+    pub backend: ActiveBackend = ActiveBackend.None,
+    pub tables: Vec<TableInfo> = [],
+    pub selected_schema: Option<str> = .None,
+    pub selected_table: Option<str> = .None,
+    pub table_filter: str = "",
+    pub target_input: str = "",
+    pub row_filter: str = "",
+    pub sql_text: str = "",
+    pub sql_caret: u64 = 0u64,
+    pub sql_doc: ui.SharedDocument,
+    pub sql_pane: ui.authority.Owner,
+    pub page: PageSpec = PageSpec.default(),
+    pub result: QueryResult = QueryResult.empty(),
+    pub grid: GridState,
+    pub columns: Vec<ColumnInfo> = [],
+    pub theme_mode: ThemeMode = .Dark,
+    pub read_only: bool = false,
+    pub browsing: bool = false,
+    pub status_msg: str = "",
+    pub error_msg: Option<str> = .None,
+    pub last_export: Option<str> = .None,
+}
+
+pub fn AppState.new(store_path: str) -> AppState needs { std.sys.Fs } fails { BloodhoundError } {
+    let store: ProfileStore = ProfileStore.empty(store_path)
+    let load_error: Option<str> = .None
+    let loaded: Result<ProfileStore, BloodhoundError> = try ProfileStore.load(store_path)
+    match loaded {
+        .Ok(loaded_store) => { store = loaded_store },
+        .Err(e) => { load_error = .Some("Could not load saved settings: ${e.message()}") },
+    }
+    let doc_text: str = ""
+    let .Some(doc) = ui.SharedDocument.new(ui.key("sql-doc"), move doc_text, ui.doc.HistoryLimit {}, 2u64) else {
+        fail BloodhoundError.Io("Could not initialize the SQL editor")
+    }
+    let .Some(pane) = doc.mount(ui.key("sql-pane"), 1u64) else {
+        fail BloodhoundError.Io("Could not mount the SQL editor")
+    }
+    AppState {
+        store: move store,
+        sql_doc: move doc,
+        sql_pane: pane,
+        grid: GridState.new(0u64, 420.0),
+        error_msg: move load_error,
+    }
+}
+
+pub fn AppState.connect(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    connect_target(mut s, raw, false)
+}
+
+pub fn AppState.connect_read_only(mut s: AppState, raw: str, read_only: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    connect_target(mut s, raw, read_only)
+}
+
+priv fn connect_target(mut s: AppState, raw: str, read_only: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let parsed: Result<ConnectionSpec, BloodhoundError> = try parse_target(raw)
+    match parsed {
+        .Ok(spec) => {
+            let effective: ConnectionSpec = if read_only { ConnectionSpec { read_only: true, ..spec } } else { spec }
+            connect_spec_state(mut s, effective)
+        },
+        .Err(e) => {
+            s.error_msg = .Some("Cannot connect: ${e.message()}")
+            s.status_msg = "Connection failed"
+        },
+    }
+}
+
+pub fn app_draw(s: AppState, mut v: ui.View<AppMsg>) {
+    let palette: Palette = Palette.for_mode(s.theme_mode)
+    v.col("app_root", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: v.style(ui.Style {
+            bg: .Some(palette.bg),
+            color: .Some(palette.text)
+        })
+    }, |mut v| {
+        v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, AppMsg.RunQuery)
+        draw_toolbar(mut v, s, palette)
+        v.row("main_row", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            draw_sidebar(mut v, s, palette)
+            draw_main_content(mut v, s, palette)
+        })
+    })
+}
+
+pub fn app_on(mut s: AppState, move msg: AppMsg, move cmds: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    match move msg {
+        AppMsg.TargetChanged(value) => { s.target_input = move value },
+        AppMsg.ConnectTarget => {
+            let raw: str = s.target_input.clone()
+            let trimmed: str = std.text.trim(raw)
+            match s.spec.clone() {
+                .Some(existing) => {
+                    if trimmed == redact_uri(existing.target) {
+                        connect_spec_state(mut s, existing)
+                    } else {
+                        s.connect(raw)
+                    }
+                },
+                .None => s.connect(raw),
+            }
+        },
+        AppMsg.TableFilterChanged(value) => { s.table_filter = move value },
+        AppMsg.RowFilterChanged(value) => { s.row_filter = move value },
+        AppMsg.SelectTable(table) => select_table(mut s, table),
+        AppMsg.LoadHistory(sql) => {
+            set_sql(mut s, sql)
+            s.status_msg = "Loaded query from history"
+            s.error_msg = .None
+        },
+        AppMsg.ClearHistory => {
+            s.store.clear_history()
+            if save_store(mut s) {
+                s.status_msg = "Cleared query history"
+                s.error_msg = .None
+            }
+        },
+        AppMsg.ConnectProfile(profile) => connect_spec_state(mut s, profile.spec),
+        AppMsg.SaveProfile => save_profile(mut s),
+        AppMsg.RemoveProfile(name) => {
+            if s.store.remove_profile(name) {
+                if save_store(mut s) {
+                    s.status_msg = "Removed profile ${name}"
+                    s.error_msg = .None
+                }
+            } else {
+                s.status_msg = "Profile not found"
+                s.error_msg = .None
+            }
+        },
+        AppMsg.ToggleReadOnly => toggle_read_only(mut s),
+        AppMsg.ToggleTheme => {
+            s.theme_mode = s.theme_mode.toggle()
+            s.status_msg = "Theme: ${s.theme_mode.label()}"
+            s.error_msg = .None
+        },
+        AppMsg.RunQuery => run_query(mut s),
+        AppMsg.SqlInsertText(text) => insert_sql(mut s, text),
+        AppMsg.SqlBackspace => backspace_sql(mut s),
+        AppMsg.SqlMoveLeft => move_sql_caret_left(mut s),
+        AppMsg.SqlMoveRight => move_sql_caret_right(mut s),
+        AppMsg.SqlMoveHome => set_sql_caret(mut s, 0u64),
+        AppMsg.SqlMoveEnd => set_sql_caret(mut s, s.sql_text.len()),
+        AppMsg.ApplyFilter => apply_row_filter(mut s),
+        AppMsg.ExportCsv => export_current(mut s, .Csv),
+        AppMsg.ExportJson => export_current(mut s, .Json),
+        AppMsg.Grid(event) => handle_grid_event(mut s, move event),
+    }
+    cmds
+}
+
+pub enum EntryOutcome {
+    Exit(u8),
+    Gui(AppState),
+}
+
+pub fn prepare_entry() -> EntryOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let args: Vec<str> = std.os.args()
+    let inv: Invocation = try {
+        parse_invocation(args.view_of())?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodhound: ${e.message()}")
+            return EntryOutcome.Exit(2u8)
+        },
+    }
+    match inv {
+        .Gui { target, read_only } => {
+            let store_path: str = default_store_path()
+            let state: AppState = try {
+                AppState.new(store_path)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("bloodhound: ${e.message()}")
+                    return EntryOutcome.Exit(2u8)
+                },
+            }
+            state.read_only = read_only
+            match target {
+                .Some(raw) => {
+                    state.connect_read_only(raw, read_only)
+                },
+                .None => (),
+            }
+            EntryOutcome.Gui(move state)
+        },
+        .Cli(_) => {
+            let (code, out, err) = run_cli(args.view_of())
+            if out.len() > 0u64 {
+                let out_bytes: Vec<u8> = std.bytes.of_str(out)
+                let wrote: bool = try {
+                    std.sys.Stdio.write_out(out_bytes.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !wrote { return EntryOutcome.Exit(1u8) }
+            }
+            if err.len() > 0u64 {
+                let trimmed: str = err.trim()
+                std.sys.Stdio.eprintln(trimmed)
+            }
+            EntryOutcome.Exit(code)
+        },
+    }
+}
+
+pub fn run_cli(args: [str]) -> (u8, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let inv: Invocation = try {
+        parse_invocation(args)?
+    } catch {
+        e => return (2u8, "", "${e.message()}\n"),
+    }
+    match inv {
+        .Gui { .. } => (2u8, "", "Choose --tables, --query, or --browse to run without a window.\n"),
+        .Cli(action) => exec_cli(action),
+    }
+}
+
+// --- CLI parsing and execution ---
+
+@derive(Copy, Eq, Show)
+priv enum CliMode {
+    Gui,
+    Tables,
+    Query,
+    Browse,
+}
+
+priv enum CliAction {
+    Help,
+    Version,
+    Tables { spec: ConnectionSpec, format: ExportFormat },
+    Query { spec: ConnectionSpec, sql: str, format: ExportFormat },
+    Browse { spec: ConnectionSpec, page: PageSpec, format: ExportFormat },
+}
+
+priv enum Invocation {
+    Gui { target: Option<str>, read_only: bool },
+    Cli(CliAction),
+}
+
+priv fn parse_invocation(args: [str]) -> Invocation fails { BloodhoundError } {
+    let target: Option<str> = .None
+    let mode: CliMode = .Gui
+    let query_sql: str = ""
+    let format: ExportFormat = .Table
+    let page: PageSpec = PageSpec.default()
+    let read_only: bool = false
+    let page_flags: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--help" || arg == "-h" {
+            return Invocation.Cli(CliAction.Help)
+        } else if arg == "--version" || arg == "-V" {
+            return Invocation.Cli(CliAction.Version)
+        } else if arg == "--read-only" {
+            read_only = true
+            i += 1u64
+        } else if arg == "--tables" {
+            if !(mode is .Gui) { fail BloodhoundError.Config("Choose only one of --tables, --query, or --browse") }
+            mode = .Tables
+            i += 1u64
+        } else if arg == "--query" {
+            if !(mode is .Gui) { fail BloodhoundError.Config("Choose only one of --tables, --query, or --browse") }
+            if i + 1u64 >= args.len() { fail BloodhoundError.Config("--query needs an SQL statement") }
+            query_sql = args[i + 1u64].clone()
+            mode = .Query
+            i += 2u64
+        } else if arg == "--browse" {
+            if !(mode is .Gui) { fail BloodhoundError.Config("Choose only one of --tables, --query, or --browse") }
+            mode = .Browse
+            i += 1u64
+        } else if arg == "--format" {
+            if i + 1u64 >= args.len() { fail BloodhoundError.Config("--format needs table, json, csv, or tsv") }
+            format = parse_export_format(args[i + 1u64])?
+            i += 2u64
+        } else if arg == "--limit" {
+            if i + 1u64 >= args.len() { fail BloodhoundError.Config("--limit needs a number") }
+            page.limit = parse_cli_u64(args[i + 1u64], "--limit")?
+            page_flags = true
+            i += 2u64
+        } else if arg == "--offset" {
+            if i + 1u64 >= args.len() { fail BloodhoundError.Config("--offset needs a number") }
+            page.offset = parse_cli_u64(args[i + 1u64], "--offset")?
+            page_flags = true
+            i += 2u64
+        } else if arg == "--filter" {
+            if i + 1u64 >= args.len() { fail BloodhoundError.Config("--filter needs a value") }
+            page.filter_expr = .Some(args[i + 1u64].clone())
+            page_flags = true
+            i += 2u64
+        } else if arg == "--order-by" {
+            if i + 1u64 >= args.len() { fail BloodhoundError.Config("--order-by needs a column name") }
+            page.order_by = .Some(args[i + 1u64].clone())
+            page_flags = true
+            i += 2u64
+        } else if arg == "--order-dir" {
+            if i + 1u64 >= args.len() { fail BloodhoundError.Config("--order-dir needs asc or desc") }
+            let dir_raw: str = std.text.lower(args[i + 1u64].clone())
+            if dir_raw == "asc" {
+                page.order_dir = .Asc
+            } else if dir_raw == "desc" {
+                page.order_dir = .Desc
+            } else {
+                fail BloodhoundError.Config("--order-dir needs asc or desc")
+            }
+            page_flags = true
+            i += 2u64
+        } else if arg.starts_with("-") {
+            fail BloodhoundError.Config("Unknown option: ${arg}")
+        } else if target is .None {
+            target = .Some(arg)
+            i += 1u64
+        } else {
+            fail BloodhoundError.Config("Unexpected argument: ${arg}")
+        }
+    }
+    if mode is .Gui {
+        if page_flags { fail BloodhoundError.Config("Page options apply only to --browse") }
+        return Invocation.Gui { target, read_only }
+    }
+    if page_flags && !(mode is .Browse) {
+        fail BloodhoundError.Config("Page options apply only to --browse")
+    }
+    let .Some(raw_target) = target else {
+        match mode {
+            .Tables => fail BloodhoundError.Config("--tables needs a connection target"),
+            .Query => fail BloodhoundError.Config("--query needs a connection target"),
+            .Browse => fail BloodhoundError.Config("--browse needs a connection target"),
+            .Gui => return Invocation.Gui { target: .None, read_only },
+        }
+    }
+    let spec: ConnectionSpec = parse_target(raw_target)?
+    let effective_spec: ConnectionSpec = if read_only { ConnectionSpec { read_only: true, ..spec } } else { spec }
+    match mode {
+        .Tables => Invocation.Cli(CliAction.Tables { spec: effective_spec, format }),
+        .Query => Invocation.Cli(CliAction.Query { spec: effective_spec, sql: query_sql, format }),
+        .Browse => {
+            if !(effective_spec.kind is .Parquet || effective_spec.kind is .Csv || effective_spec.kind is .Tsv) {
+                fail BloodhoundError.Config("--browse only applies to .parquet, .csv, and .tsv files; use --query for databases")
+            }
+            Invocation.Cli(CliAction.Browse { spec: effective_spec, page, format })
+        },
+        .Gui => Invocation.Gui { target: .None, read_only },
+    }
+}
+
+priv fn parse_export_format(raw: str) -> ExportFormat fails { BloodhoundError } {
+    let lower: str = std.text.lower(raw)
+    if lower == "table" { return .Table }
+    if lower == "json" { return .Json }
+    if lower == "csv" { return .Csv }
+    if lower == "tsv" { return .Tsv }
+    fail BloodhoundError.Config("Unknown format '${raw}'. Use table, json, csv, or tsv.")
+}
+
+priv fn parse_cli_u64(raw: str, flag: str) -> u64 fails { BloodhoundError } {
+    let trimmed: str = std.text.trim(raw)
+    let n: u64 = try { std.num.parse_u64(trimmed)? } catch {
+        std.Malformed { .. } => fail BloodhoundError.Config("${flag} needs a number"),
+        std.Overflow { .. } => fail BloodhoundError.Config("${flag} number is too large"),
+    }
+    n
+}
+
+priv fn help_text() -> str {
+    let out: str = ""
+    out.push("Bloodhound - browse SQL databases and data files\n")
+    out.push("\n")
+    out.push("Usage:\n")
+    out.push("  bloodhound                              Open the desktop window\n")
+    out.push("  bloodhound <path-or-uri> [--read-only]  Open the window connected to a source\n")
+    out.push("  bloodhound <path-or-uri> --tables [--format table|json|csv|tsv] [--read-only]\n")
+    out.push("  bloodhound <path-or-uri> --query \"SQL\" [--format table|json|csv|tsv] [--read-only]\n")
+    out.push("  bloodhound <path-or-uri> --browse [--limit N] [--offset N] [--filter TEXT]\n")
+    out.push("             [--order-by COLUMN] [--order-dir asc|desc] [--format table|json|csv|tsv]\n")
+    out.push("  bloodhound --help\n")
+    out.push("  bloodhound --version\n")
+    out.push("\n")
+    out.push("Sources:\n")
+    out.push("  SQLite:     app.db, app.sqlite, app.sqlite3, sqlite://path, :memory:\n")
+    out.push("  PostgreSQL: postgres://user:password@host:5432/database\n")
+    out.push("  Files:      data.parquet, data.csv, data.tsv\n")
+    out.push("\n")
+    out.push("Options:\n")
+    out.push("  --format    Choose the output format for --tables, --query, and --browse (default: table)\n")
+    out.push("  --read-only Open SQLite or PostgreSQL in read-only mode\n")
+    out.push("  --browse    Browse a flat file with paging, sorting, and filtering\n")
+    out.push("\n")
+    out.push("Examples:\n")
+    out.push("  bloodhound sales.db --tables\n")
+    out.push("  bloodhound sales.db --query \"SELECT id, name FROM users ORDER BY id\" --format json\n")
+    out.push("  bloodhound metrics.csv --browse --filter \"score > 5\" --format csv\n")
+    out
+}
+
+priv fn exec_cli(action: CliAction) -> (u8, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    match action {
+        .Help => (0u8, help_text(), ""),
+        .Version => (0u8, "bloodhound 0.1.0\n", ""),
+        .Tables { spec, format } => {
+            let base: ConnectionSpec = spec.clone()
+            let tables_spec: ConnectionSpec = ConnectionSpec { read_only: true, ..base }
+            let backend: ActiveBackend = try { open_backend(tables_spec)? } catch {
+                e => return (1u8, "", "${e.message()}\n"),
+            }
+            let tables: Vec<TableInfo> = try { list_backend_tables(backend)? } catch {
+                e => return (1u8, "", "${e.message()}\n"),
+            }
+            let res: QueryResult = tables_result(move tables)
+            (0u8, with_newline(export_result(res, format)), "")
+        },
+        .Query { spec, sql, format } => {
+            let backend: ActiveBackend = try { open_backend(spec)? } catch {
+                e => return (1u8, "", "${e.message()}\n"),
+            }
+            let res: QueryResult = try { exec_backend_sql(backend, sql)? } catch {
+                e => return (1u8, "", "${e.message()}\n"),
+            }
+            (0u8, with_newline(export_result(res, format)), "")
+        },
+        .Browse { spec, page, format } => {
+            let backend: ActiveBackend = try { open_backend(spec)? } catch {
+                e => return (1u8, "", "${e.message()}\n"),
+            }
+            let res: QueryResult = match backend {
+                .File(src) => src.browse_page(page),
+                _ => return (1u8, "", "This source does not support --browse.\n"),
+            }
+            (0u8, with_newline(export_result(res, format)), "")
+        },
+    }
+}
+
+priv fn with_newline(s: str) -> str {
+    if s.len() == 0u64 { return "\n" }
+    if s.byte(s.len() - 1u64) == 10u8 { return s.clone() }
+    let out: str = s.clone()
+    out.push("\n")
+    out
+}
+
+priv fn tables_result(move tables: Vec<TableInfo>) -> QueryResult {
+    let total: u64 = tables.len()
+    let columns: Vec<ColumnInfo> = [
+        ColumnInfo { name: "schema", data_type: "TEXT" },
+        ColumnInfo { name: "name", data_type: "TEXT" },
+        ColumnInfo { name: "kind", data_type: "TEXT" },
+    ]
+    let rows: Vec<RowData> = []
+    for t in move tables {
+        let cells: Vec<CellVal> = [
+            CellVal.Text(t.schema.clone()),
+            CellVal.Text(t.name.clone()),
+            CellVal.Text(t.kind.label()),
+        ]
+        rows.push(RowData { cells })
+    }
+    QueryResult { columns: move columns, rows: move rows, total_rows: .Some(total) }
+}
+
+// --- Source backends ---
+
+priv fn open_backend(spec: ConnectionSpec) -> ActiveBackend needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
+    match spec.kind {
+        .Sqlite => {
+            let src = SqliteSource.open(spec)?
+            ActiveBackend.Sqlite(move src)
+        },
+        .Postgres => {
+            let src = PgSource.connect(spec)?
+            ActiveBackend.Postgres(move src)
+        },
+        .Parquet => {
+            let src = FileSource.open(spec.target, .Parquet)?
+            ActiveBackend.File(move src)
+        },
+        .Csv => {
+            let src = FileSource.open(spec.target, .Csv)?
+            ActiveBackend.File(move src)
+        },
+        .Tsv => {
+            let src = FileSource.open(spec.target, .Tsv)?
+            ActiveBackend.File(move src)
+        },
+    }
+}
+
+priv fn list_backend_tables(backend: ActiveBackend) -> Vec<TableInfo> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
+    match backend {
+        .Sqlite(src) => src.list_tables()?,
+        .Postgres(src) => src.list_tables()?,
+        .File(src) => {
+            let info: TableInfo = src.table_info()
+            [info]
+        },
+        .None => [],
+    }
+}
+
+priv fn backend_columns(backend: ActiveBackend, table: TableInfo) -> Vec<ColumnInfo> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
+    match backend {
+        .Sqlite(src) => src.inspect_columns(table.name)?,
+        .Postgres(src) => src.inspect_columns(table.schema, table.name)?,
+        .File(src) => src.columns(),
+        .None => [],
+    }
+}
+
+priv fn browse_backend(backend: ActiveBackend, table: TableInfo, page: PageSpec) -> QueryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
+    match backend {
+        .Sqlite(src) => src.browse_page(table.name, page)?,
+        .Postgres(src) => src.browse_page(table.schema, table.name, page)?,
+        .File(src) => src.browse_page(page),
+        .None => fail BloodhoundError.Connection("Connect to a source first."),
+    }
+}
+
+priv fn exec_backend_sql(backend: ActiveBackend, sql: str) -> QueryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
+    match backend {
+        .Sqlite(src) => src.exec_sql(sql)?,
+        .Postgres(src) => src.exec_sql(sql)?,
+        .File(src) => exec_file_sql(src, sql)?,
+        .None => fail BloodhoundError.Connection("Connect to a source first."),
+    }
+}
+
+priv fn exec_file_sql(src: FileSource, sql: str) -> QueryResult fails { BloodhoundError } {
+    let page: PageSpec = parse_file_select_page(sql, src.info.name)?
+    src.browse_page(page)
+}
+
+priv fn parse_file_select_page(sql: str, table_name: str) -> PageSpec fails { BloodhoundError } {
+    let trimmed: str = std.text.trim(sql)
+    let end: u64 = trimmed.len()
+    while end > 0u64 {
+        let b: u8 = trimmed.byte(end - 1u64)
+        if b == 59u8 || b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let body: str = ""
+    body.push(trimmed[0u64..end])
+    let tokens: Vec<str> = split_tokens(std.text.lower(body))
+    if tokens.len() < 2u64 || tokens[0] != "select" || tokens[1] != "*" {
+        fail BloodhoundError.Unsupported("Flat file sources only run SELECT * queries. Use --browse to browse rows.")
+    }
+    let page: PageSpec = PageSpec.default()
+    let i: u64 = 2u64
+    while i < tokens.len() {
+        let tok: str = tokens[i].clone()
+        if tok == "from" {
+            if i + 1u64 >= tokens.len() { fail BloodhoundError.Unsupported("SELECT * FROM needs a table name") }
+            let raw_ident: str = strip_ident_quotes(tokens[i + 1u64].clone())
+            if std.text.lower(raw_ident) != std.text.lower(table_name) {
+                fail BloodhoundError.NotFound("Table '${raw_ident}' was not found")
+            }
+            i += 2u64
+        } else if tok == "limit" {
+            if i + 1u64 >= tokens.len() { fail BloodhoundError.Unsupported("LIMIT needs a number") }
+            page.limit = parse_file_number(tokens[i + 1u64], "LIMIT")?
+            i += 2u64
+        } else if tok == "offset" {
+            if i + 1u64 >= tokens.len() { fail BloodhoundError.Unsupported("OFFSET needs a number") }
+            page.offset = parse_file_number(tokens[i + 1u64], "OFFSET")?
+            i += 2u64
+        } else {
+            fail BloodhoundError.Unsupported("Flat file sources only support SELECT *, FROM, LIMIT, and OFFSET.")
+        }
+    }
+    page
+}
+
+priv fn strip_ident_quotes(raw: str) -> str {
+    let n: u64 = raw.len()
+    if n >= 2u64 {
+        let first: u8 = raw.byte(0u64)
+        let last: u8 = raw.byte(n - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) || (first == 96u8 && last == 96u8) {
+            let out: str = ""
+            out.push(raw[1u64..(n - 1u64)])
+            return out
+        }
+    }
+    raw.clone()
+}
+
+priv fn parse_file_number(raw: str, keyword: str) -> u64 fails { BloodhoundError } {
+    let n: u64 = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail BloodhoundError.Unsupported("${keyword} needs a number"),
+        std.Overflow { .. } => fail BloodhoundError.Unsupported("${keyword} number is too large"),
+    }
+    n
+}
+
+priv fn split_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if is_space_byte(s.byte(i)) {
+            i += 1u64
+        } else {
+            let start: u64 = i
+            while i < n && !is_space_byte(s.byte(i)) { i += 1u64 }
+            let tok: str = ""
+            tok.push(s[start..i])
+            out.push(move tok)
+        }
+    }
+    out
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+// --- App state operations ---
+
+priv fn connect_spec_state(mut s: AppState, spec: ConnectionSpec) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let backend: ActiveBackend = try {
+        open_backend(spec)?
+    } catch {
+        e => {
+            s.error_msg = .Some("Cannot connect: ${e.message()}")
+            s.status_msg = "Connection failed"
+            return
+        },
+    }
+    let tables: Vec<TableInfo> = try {
+        list_backend_tables(backend)?
+    } catch {
+        e => {
+            s.error_msg = .Some("Cannot list tables: ${e.message()}")
+            s.status_msg = "Connection failed"
+            return
+        },
+    }
+    let ro: bool = spec.read_only
+    let label: str = display_connection(spec)
+    s.spec = .Some(spec.clone())
+    s.backend = move backend
+    s.tables = move tables
+    s.selected_schema = .None
+    s.selected_table = .None
+    s.columns = []
+    s.read_only = ro
+    s.browsing = false
+    s.target_input = redact_uri(spec.target)
+    s.page = PageSpec.default()
+    s.row_filter = ""
+    s.result = QueryResult.empty()
+    s.grid.sync_result(s.result)
+    s.status_msg = "Connected to ${label}"
+    s.error_msg = .None
+}
+
+priv fn toggle_read_only(mut s: AppState) {
+    let next: bool = !s.read_only
+    apply_read_only(mut s, next)
+}
+
+priv fn apply_read_only(mut s: AppState, ro: bool) {
+    match s.spec.clone() {
+        .None => {
+            s.error_msg = .Some("Connect to a source first.")
+            s.status_msg = "Connection failed"
+        },
+        .Some(spec) => {
+            if spec.kind is .Parquet || spec.kind is .Csv || spec.kind is .Tsv {
+                s.read_only = true
+                s.status_msg = "Flat files are always read-only"
+                s.error_msg = .None
+                return
+            }
+            let old: ActiveBackend = std.mem.replace(mut s.backend, ActiveBackend.None)
+            match old {
+                .Sqlite(src) => {
+                    src.read_only = ro
+                    s.backend = ActiveBackend.Sqlite(move src)
+                },
+                .Postgres(pg) => {
+                    pg.spec.read_only = ro
+                    s.backend = ActiveBackend.Postgres(move pg)
+                },
+                .File(src) => s.backend = ActiveBackend.File(move src),
+                .None => (),
+            }
+            s.spec = .Some(ConnectionSpec { read_only: ro, ..spec.clone() })
+            s.read_only = ro
+            s.status_msg = if ro { "Read-only mode enabled" } else { "Read-write mode enabled" }
+            s.error_msg = .None
+        },
+    }
+}
+
+priv fn save_profile(mut s: AppState) needs { std.sys.Fs } {
+    match s.spec.clone() {
+        .Some(spec) => {
+            let name: str = if spec.name.len() > 0u64 { spec.name.clone() } else { display_connection(spec) }
+            s.store.upsert_profile(name, spec)
+            if save_store(mut s) {
+                s.status_msg = "Saved profile ${name}"
+                s.error_msg = .None
+            }
+        },
+        .None => {
+            s.error_msg = .Some("Connect to a source first.")
+            s.status_msg = "Profile not saved"
+        },
+    }
+}
+
+priv fn save_store(mut s: AppState) -> bool needs { std.sys.Fs } {
+    let result: Result<(), BloodhoundError> = try s.store.save()
+    match result {
+        .Ok(_) => true,
+        .Err(e) => {
+            s.error_msg = .Some(e.message())
+            s.status_msg = "Could not save settings"
+            false
+        },
+    }
+}
+
+priv fn set_sql(mut s: AppState, text: str) {
+    s.sql_text = text.clone()
+    let n: u64 = s.sql_text.len()
+    let clamped: u64 = std.num.min<u64>(s.sql_caret, n)
+    s.sql_caret = std.text.floor_char_boundary(s.sql_text, clamped)
+    let doc_text: str = s.sql_text.clone()
+    let .Some(doc) = ui.SharedDocument.new(ui.key("sql-doc"), move doc_text, ui.doc.HistoryLimit {}, 2u64) else { return }
+    let .Some(pane) = doc.mount(ui.key("sql-pane"), 1u64) else { return }
+    let _ = doc.position(pane, 0u64, ui.doc.Selection { anchor: s.sql_caret, caret: s.sql_caret }, 0.0)
+    s.sql_doc = move doc
+    s.sql_pane = pane
+}
+
+priv fn set_sql_caret(mut s: AppState, at: u64) {
+    let n: u64 = s.sql_text.len()
+    s.sql_caret = std.text.floor_char_boundary(s.sql_text, std.num.min<u64>(at, n))
+    let _ = s.sql_doc.position(s.sql_pane, 0u64, ui.doc.Selection { anchor: s.sql_caret, caret: s.sql_caret }, 0.0)
+}
+
+priv fn insert_sql(mut s: AppState, text: str) {
+    let current: str = s.sql_text.clone()
+    let n: u64 = current.len()
+    let caret: u64 = std.text.floor_char_boundary(current, std.num.min<u64>(s.sql_caret, n))
+    let next: str = ""
+    next.push(current[0u64..caret])
+    next.push(text)
+    next.push(current[caret..n])
+    s.sql_caret = caret + text.len()
+    set_sql(mut s, next)
+}
+
+priv fn move_sql_caret_left(mut s: AppState) {
+    let n: u64 = s.sql_text.len()
+    let caret: u64 = std.text.floor_char_boundary(s.sql_text, std.num.min<u64>(s.sql_caret, n))
+    if caret == 0u64 { return }
+    set_sql_caret(mut s, std.text.floor_char_boundary(s.sql_text, caret - 1u64))
+}
+
+priv fn move_sql_caret_right(mut s: AppState) {
+    let n: u64 = s.sql_text.len()
+    let caret: u64 = std.text.floor_char_boundary(s.sql_text, std.num.min<u64>(s.sql_caret, n))
+    if caret >= n { return }
+    let decoded: std.text.Decoded = std.text.decode_char(s.sql_text, caret)
+    let step: u64 = if decoded.len == 0u64 { 1u64 } else { decoded.len }
+    set_sql_caret(mut s, caret + step)
+}
+
+priv fn backspace_sql(mut s: AppState) {
+    let current: str = s.sql_text.clone()
+    let n: u64 = current.len()
+    let caret: u64 = std.text.floor_char_boundary(current, std.num.min<u64>(s.sql_caret, n))
+    if caret == 0u64 { return }
+    let cut: u64 = std.text.floor_char_boundary(current, caret - 1u64)
+    let next: str = ""
+    next.push(current[0u64..cut])
+    next.push(current[caret..n])
+    s.sql_caret = cut
+    set_sql(mut s, next)
+}
+
+priv fn run_query(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let sql: str = s.sql_text.clone()
+    if std.text.trim(sql).len() == 0u64 {
+        s.error_msg = .Some("Write an SQL query first.")
+        s.status_msg = "Query is empty"
+        return
+    }
+    let res: QueryResult = try {
+        exec_backend_sql(s.backend, sql)?
+    } catch {
+        e => {
+            s.error_msg = .Some(e.message())
+            s.status_msg = "Query failed"
+            return
+        },
+    }
+    let rows: u64 = res.row_count()
+    let elapsed: u64 = res.elapsed_ms
+    s.browsing = false
+    s.page = PageSpec.default()
+    s.row_filter = ""
+    s.selected_schema = .None
+    s.selected_table = .None
+    s.columns = res.columns.clone()
+    s.grid.sync_result(res)
+    s.result = move res
+    s.status_msg = "Query finished: ${rows} rows in ${elapsed} ms"
+    s.error_msg = .None
+    match s.spec.clone() {
+        .Some(spec) => {
+            s.store.record_history(spec, sql, elapsed, rows)
+            if !save_store(mut s) {
+                s.status_msg = "Query finished: ${rows} rows in ${elapsed} ms; settings were not saved"
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn select_table(mut s: AppState, table: TableInfo) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if table.kind is .Index {
+        s.status_msg = "Index ${table.name} does not store rows"
+        s.error_msg = .None
+        return
+    }
+    let next_page: PageSpec = PageSpec.default()
+    if browse_table_page(mut s, table, next_page) {
+        s.page = next_page
+        s.row_filter = ""
+    }
+}
+
+priv fn browse_table_page(mut s: AppState, table: TableInfo, page: PageSpec) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let res: QueryResult = try {
+        browse_backend(s.backend, table, page)?
+    } catch {
+        e => {
+            s.error_msg = .Some(e.message())
+            s.status_msg = "Could not load rows"
+            return false
+        },
+    }
+    let cols: Vec<ColumnInfo> = try {
+        backend_columns(s.backend, table)?
+    } catch {
+        e => {
+            s.error_msg = .Some(e.message())
+            s.status_msg = "Could not inspect columns"
+            return false
+        },
+    }
+    s.selected_schema = .Some(table.schema.clone())
+    s.selected_table = .Some(table.name.clone())
+    s.browsing = true
+    s.columns = move cols
+    s.grid.sync_result(res)
+    s.result = move res
+    s.status_msg = "Browsing ${table.qualified_name()} · ${s.result.row_count()} rows"
+    s.error_msg = .None
+    true
+}
+
+priv fn refresh_browse(mut s: AppState) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if !s.browsing { return false }
+    let found: Option<TableInfo> = find_table(s.tables, s.selected_schema, s.selected_table)
+    match found {
+        .Some(table) => browse_table_page(mut s, table, s.page),
+        .None => false,
+    }
+}
+
+priv fn find_table(tables: Vec<TableInfo>, schema: Option<str>, name: Option<str>) -> Option<TableInfo> {
+    let .Some(target) = name else { return .None }
+    let require_schema: bool = schema.is_some()
+    let wanted: str = match schema {
+        .Some(sch) => sch.clone(),
+        .None => "",
+    }
+    for t in tables {
+        if t.name == target {
+            if require_schema && t.schema != wanted { continue }
+            return .Some(TableInfo {
+                schema: t.schema.clone(),
+                name: t.name.clone(),
+                kind: t.kind,
+                row_estimate: t.row_estimate,
+            })
+        }
+    }
+    .None
+}
+
+priv fn apply_row_filter(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let trimmed: str = std.text.trim(s.row_filter)
+    if trimmed.len() == 0u64 {
+        s.page.filter_expr = .None
+    } else {
+        s.page.filter_expr = .Some(trimmed.clone())
+    }
+    s.page.offset = 0u64
+    if !refresh_browse(mut s) {
+        s.status_msg = "Select a table to filter rows"
+        s.error_msg = .None
+    }
+}
+
+priv fn handle_grid_event(mut s: AppState, move event: GridEvent) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    match move event {
+        GridEvent.SortColumn { col_name } => {
+            let same: bool = match s.page.order_by.clone() {
+                .Some(current) => current == col_name,
+                .None => false,
+            }
+            if same {
+                s.page.order_dir = s.page.order_dir.toggle()
+            } else {
+                s.page.order_by = .Some(col_name.clone())
+                s.page.order_dir = .Asc
+            }
+            if !refresh_browse(mut s) {
+                sort_result_rows(mut s.result, col_name, s.page.order_dir)
+                s.grid.sync_result(s.result)
+                s.status_msg = "Sorted by ${col_name}"
+            }
+        },
+        GridEvent.SelectCell { row, col } => s.grid.select_cell(s.result, row, col),
+        GridEvent.MoveRow { delta } => s.grid.move_selection(s.result, delta, 0i64),
+        GridEvent.MoveCol { delta } => s.grid.move_selection(s.result, 0i64, delta),
+        GridEvent.CloseInspector => s.grid.close_inspector(),
+        GridEvent.NextPage => {
+            s.page = PageSpec.next_page(s.page)
+            if !refresh_browse(mut s) { s.status_msg = "Select a table to browse pages" }
+        },
+        GridEvent.PrevPage => {
+            s.page = PageSpec.prev_page(s.page)
+            if !refresh_browse(mut s) { s.status_msg = "Select a table to browse pages" }
+        },
+    }
+}
+
+priv fn sort_result_rows(mut result: QueryResult, col_name: str, dir: SortDir) {
+    let found: Option<u64> = result.columns.find_index { c => c.name == col_name }
+    let .Some(ci) = found else { return }
+    result.rows.sort_by(|a: RowData, b: RowData| -> std.Ordering {
+        let av: CellVal = match a.cells.get_cloned(ci) {
+            .Some(v) => v,
+            .None => CellVal.Null,
+        }
+        let bv: CellVal = match b.cells.get_cloned(ci) {
+            .Some(v) => v,
+            .None => CellVal.Null,
+        }
+        let ord: std.Ordering = CellVal.compare(av, bv)
+        match dir {
+            .Asc => ord,
+            .Desc => match ord {
+                .Less => .Greater,
+                .Greater => .Less,
+                .Equal => .Equal,
+            },
+        }
+    })
+}
+
+priv fn export_current(mut s: AppState, format: ExportFormat) needs { std.sys.Fs } {
+    if s.result.columns.len() == 0u64 && s.result.rows.len() == 0u64 && s.result.rows_affected == 0u64 && s.result.status_text.len() == 0u64 {
+        s.error_msg = .Some("Run a query before exporting.")
+        s.status_msg = "Nothing to export"
+        return
+    }
+    let content: str = export_result(s.result, format)
+    let file_name: str = match format {
+        .Csv => "bloodhound-export.csv",
+        .Json => "bloodhound-export.json",
+        .Tsv => "bloodhound-export.tsv",
+        .Table => "bloodhound-export.txt",
+    }
+    let wrote: Result<(), std.sys.IoError> = try std.sys.write_text(file_name, content)
+    s.last_export = .Some(content.clone())
+    match wrote {
+        .Ok(_) => {
+            s.status_msg = "Exported ${file_name} (${content.len()} bytes)"
+            s.error_msg = .None
+        },
+        .Err(_) => {
+            s.status_msg = "Prepared export (${content.len()} bytes); could not write ${file_name}"
+            s.error_msg = .None
+        },
+    }
+}
+
+priv fn filtered_tables(tables: Vec<TableInfo>, filter: str) -> Vec<TableInfo> {
+    let needle: str = std.text.lower(std.text.trim(filter))
+    let out: Vec<TableInfo> = []
+    if needle.len() == 0u64 {
+        for t in tables {
+            out.push(TableInfo {
+                schema: t.schema.clone(),
+                name: t.name.clone(),
+                kind: t.kind,
+                row_estimate: t.row_estimate,
+            })
+        }
+        return out
+    }
+    for t in tables {
+        let qualified: str = t.qualified_name()
+        if std.text.lower(qualified).contains(needle) || std.text.lower(t.name).contains(needle) {
+            out.push(TableInfo {
+                schema: t.schema.clone(),
+                name: t.name.clone(),
+                kind: t.kind,
+                row_estimate: t.row_estimate,
+            })
+        }
+    }
+    out
+}
+
+priv fn history_item_label(target: str, sql: str) -> str {
+    let flat: str = sql.replace("\n", " ").replace("\r", " ")
+    let n: u64 = flat.len()
+    let cut: u64 = std.num.min<u64>(n, 36u64)
+    let bound: u64 = std.text.floor_char_boundary(flat, cut)
+    let preview: str = ""
+    preview.push(flat[0u64..bound])
+    if bound < n { preview.push("...") }
+    "${target}: ${preview}"
+}
+
+// --- Drawing ---
+
+priv fn map_grid_event(move event: GridEvent) -> AppMsg {
+    AppMsg.Grid(move event)
+}
+
+priv fn editor_input(move e: ui.InputEvent) -> ui.Reply<AppMsg> {
+    let mods: ui.Mods = e.mods
+    match e.kind {
+        .Down { .. } => .Take,
+        .Key { key: .Enter, .. } => {
+            if mods.cmd || mods.ctrl {
+                .Send(AppMsg.RunQuery)
+            } else {
+                .Send(AppMsg.SqlInsertText("\n"))
+            }
+        },
+        .Key { key: .Space, .. } => .Send(AppMsg.SqlInsertText(" ")),
+        .Key { key: .Tab, .. } => .Send(AppMsg.SqlInsertText("  ")),
+        .Key { key: .Backspace, .. } => .Send(AppMsg.SqlBackspace),
+        .Key { key: .Left, .. } => .Send(AppMsg.SqlMoveLeft),
+        .Key { key: .Right, .. } => .Send(AppMsg.SqlMoveRight),
+        .Key { key: .Home, .. } => .Send(AppMsg.SqlMoveHome),
+        .Key { key: .End, .. } => .Send(AppMsg.SqlMoveEnd),
+        .Text { text } => .Send(AppMsg.SqlInsertText(text.clone())),
+        _ => .Pass,
+    }
+}
+
+priv fn draw_toolbar(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
+    v.row("toolbar", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 48.0 },
+        align: .Center,
+        gap: 8.0,
+        pad: ui.Insets.xy(12.0, 0.0),
+        style: v.style(ui.Style {
+            bg: .Some(palette.toolbar_bg),
+            border_w: 1.0,
+            border: .Some(palette.border)
+        })
+    }, |mut v| {
+        let title: str = match s.spec.clone() {
+            .Some(spec) => display_connection(spec),
+            .None => "No active source",
+        }
+        v.text_box("active_connection", title, .Fill, .Hug, v.style(ui.Style {
+            color: .Some(palette.text),
+            font: ui_font(14.0, ui.FACE_SEMIBOLD)
+        }))
+        let ro_label: str = if s.read_only { "READ-ONLY" } else { "READ-WRITE" }
+        let ro_color: ui.Color = if s.read_only { palette.warn } else { palette.ok }
+        v.button_styled("toggle_readonly", ro_label, v.style(ui.Style {
+            bg: .Some(palette.panel_bg),
+            hover_bg: .Some(palette.row_hover_bg),
+            color: .Some(ro_color),
+            border_w: 1.0,
+            border: .Some(palette.border),
+            pad: ui.Insets.xy(10.0, 5.0),
+            radius: 6.0,
+            font: tabular_font(11.0)
+        }), AppMsg.ToggleReadOnly)
+        let theme_label: str = "Theme: ${s.theme_mode.label()}"
+        v.button_styled("toggle_theme", theme_label, v.style(ui.Style {
+            bg: .Some(palette.panel_bg),
+            hover_bg: .Some(palette.row_hover_bg),
+            color: .Some(palette.text),
+            border_w: 1.0,
+            border: .Some(palette.border),
+            pad: ui.Insets.xy(10.0, 5.0),
+            radius: 6.0,
+            font: ui_font(12.0, ui.FACE_MEDIUM)
+        }), AppMsg.ToggleTheme)
+        v.button_styled("export_csv", "Export CSV", v.style(ui.Style {
+            bg: .Some(palette.panel_bg),
+            hover_bg: .Some(palette.row_hover_bg),
+            color: .Some(palette.text),
+            border_w: 1.0,
+            border: .Some(palette.border),
+            pad: ui.Insets.xy(10.0, 5.0),
+            radius: 6.0,
+            font: ui_font(12.0, ui.FACE_MEDIUM)
+        }), AppMsg.ExportCsv)
+        v.button_styled("export_json", "Export JSON", v.style(ui.Style {
+            bg: .Some(palette.panel_bg),
+            hover_bg: .Some(palette.row_hover_bg),
+            color: .Some(palette.text),
+            border_w: 1.0,
+            border: .Some(palette.border),
+            pad: ui.Insets.xy(10.0, 5.0),
+            radius: 6.0,
+            font: ui_font(12.0, ui.FACE_MEDIUM)
+        }), AppMsg.ExportJson)
+    })
+    let status_text: str = match s.error_msg.clone() {
+        .Some(msg) => msg,
+        .None => if s.status_msg.len() > 0u64 { s.status_msg.clone() } else { "Ready" },
+    }
+    let status_color: ui.Color = if s.error_msg.is_some() { palette.danger } else { palette.text_muted }
+    v.row("status_bar", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 26.0 },
+        align: .Center,
+        pad: ui.Insets.xy(12.0, 0.0),
+        style: v.style(ui.Style {
+            bg: .Some(palette.panel_bg),
+            border_w: 1.0,
+            border: .Some(palette.border)
+        })
+    }, |mut v| {
+        v.text_box("status_text", status_text, .Fill, .Hug, v.style(ui.Style {
+            color: .Some(status_color),
+            font: ui_font(12.0, ui.FACE_REGULAR)
+        }))
+    })
+}
+
+priv fn draw_sidebar(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
+    v.scroll("sidebar", ui.Box {
+        w: .Fixed { pt: SIDEBAR_WIDTH_PT },
+        h: .Fill,
+        gap: 8.0,
+        pad: ui.Insets.all(10.0),
+        style: v.style(ui.Style {
+            bg: .Some(palette.panel_bg),
+            border_w: 1.0,
+            border: .Some(palette.border)
+        })
+    }, |mut v| {
+        let field_st: ui.StyleId = v.style(ui.Style {
+            bg: .Some(palette.editor_bg),
+            color: .Some(palette.text),
+            border_w: 1.0,
+            border: .Some(palette.border),
+            pad: ui.Insets.xy(8.0, 5.0),
+            radius: 4.0,
+            font: ui_font(12.0, ui.FACE_REGULAR)
+        })
+        let field_spec: ui.FieldSpec = ui.FieldSpec { style: field_st, h: .Fixed { pt: 30.0 } }
+        v.text_box("connection_heading", "Connection", .Fill, .Hug, v.style(ui.Style {
+            color: .Some(palette.text_muted),
+            font: ui_font(11.0, ui.FACE_SEMIBOLD)
+        }))
+        v.field("target_input", "Path or postgres:// URI...", s.target_input, field_spec, |move text| AppMsg.TargetChanged(move text))
+        v.row("connect_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+            v.button_styled("connect_btn", "Connect", v.style(ui.Style {
+                bg: .Some(palette.accent_soft),
+                hover_bg: .Some(palette.row_hover_bg),
+                color: .Some(palette.accent),
+                border_w: 1.0,
+                border: .Some(palette.accent),
+                pad: ui.Insets.xy(12.0, 6.0),
+                radius: 6.0,
+                font: ui_font(12.0, ui.FACE_MEDIUM)
+            }), AppMsg.ConnectTarget)
+            v.button_styled("save_profile_btn", "Save", v.style(ui.Style {
+                bg: .Some(palette.panel_bg),
+                hover_bg: .Some(palette.row_hover_bg),
+                color: .Some(palette.text),
+                border_w: 1.0,
+                border: .Some(palette.border),
+                pad: ui.Insets.xy(12.0, 6.0),
+                radius: 6.0,
+                font: ui_font(12.0, ui.FACE_MEDIUM)
+            }), AppMsg.SaveProfile)
+        })
+        if s.store.data.profiles.len() > 0u64 {
+            v.text_box("saved_heading", "Saved", .Fill, .Hug, v.style(ui.Style {
+                color: .Some(palette.text_muted),
+                font: ui_font(11.0, ui.FACE_SEMIBOLD)
+            }))
+            let item_st = v.style(ui.Style {
+                bg: .Some(palette.panel_bg),
+                hover_bg: .Some(palette.row_hover_bg),
+                color: .Some(palette.text),
+                border_w: 1.0,
+                border: .Some(palette.border),
+                pad: ui.Insets.xy(8.0, 4.0),
+                radius: 4.0,
+                font: ui_font(12.0, ui.FACE_REGULAR)
+            })
+            let remove_st = v.style(ui.Style {
+                bg: .Some(palette.panel_bg),
+                hover_bg: .Some(palette.row_hover_bg),
+                color: .Some(palette.danger),
+                border_w: 1.0,
+                border: .Some(palette.border),
+                pad: ui.Insets.xy(8.0, 4.0),
+                radius: 4.0,
+                font: ui_font(11.0, ui.FACE_MEDIUM)
+            })
+            for i in 0..s.store.data.profiles.len() {
+                let .Some(p) = s.store.data.profiles.get_view(i) else { break }
+                let profile_name: str = p.name.clone()
+                let profile_spec: ConnectionSpec = p.spec.clone()
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                    v.button_box("profile", profile_name.clone(), .Fill, .Hug, item_st, AppMsg.ConnectProfile(SavedProfile { name: profile_name.clone(), spec: profile_spec.clone() }))
+                    v.button_styled("remove_profile", "x", remove_st, AppMsg.RemoveProfile(profile_name.clone()))
+                })
+            }
+        }
+        v.row("history_header", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            v.text_box("history_heading", "History", .Fill, .Hug, v.style(ui.Style {
+                color: .Some(palette.text_muted),
+                font: ui_font(11.0, ui.FACE_SEMIBOLD)
+            }))
+            if s.store.data.history.len() > 0u64 {
+                v.button_styled("clear_history", "Clear", v.style(ui.Style {
+                    bg: .Some(palette.panel_bg),
+                    hover_bg: .Some(palette.row_hover_bg),
+                    color: .Some(palette.text_muted),
+                    border_w: 1.0,
+                    border: .Some(palette.border),
+                    pad: ui.Insets.xy(8.0, 3.0),
+                    radius: 4.0,
+                    font: ui_font(11.0, ui.FACE_MEDIUM)
+                }), AppMsg.ClearHistory)
+            }
+        })
+        if s.store.data.history.len() == 0u64 {
+            v.text_box("history_empty", "No queries yet", .Fill, .Hug, v.style(ui.Style {
+                color: .Some(palette.text_subtle),
+                font: ui_font(11.5, ui.FACE_REGULAR)
+            }))
+        } else {
+            let hist_st = v.style(ui.Style {
+                bg: .Some(palette.panel_bg),
+                hover_bg: .Some(palette.row_hover_bg),
+                color: .Some(palette.text),
+                border_w: 1.0,
+                border: .Some(palette.border),
+                pad: ui.Insets.xy(8.0, 4.0),
+                radius: 4.0,
+                font: tabular_font(11.0)
+            })
+            let shown: u64 = std.num.min<u64>(s.store.data.history.len(), 12u64)
+            for i in 0..shown {
+                let .Some(h) = s.store.data.history.get_view(i) else { break }
+                let label: str = history_item_label(h.target_display, h.sql)
+                let sql_copy: str = h.sql.clone()
+                v.button_box("history_item_${i}", label, .Fill, .Hug, hist_st, AppMsg.LoadHistory(move sql_copy))
+            }
+        }
+        v.text_box("tables_heading", "Tables", .Fill, .Hug, v.style(ui.Style {
+            color: .Some(palette.text_muted),
+            font: ui_font(11.0, ui.FACE_SEMIBOLD)
+        }))
+        v.field("table_filter", "Filter tables...", s.table_filter, field_spec, |move text| AppMsg.TableFilterChanged(move text))
+        let filtered: Vec<TableInfo> = filtered_tables(s.tables, s.table_filter)
+        if filtered.len() == 0u64 {
+            let empty_text: str = if s.tables.len() == 0u64 { "Connect to a source to list tables" } else { "No tables match the filter" }
+            v.text_box("tables_empty", empty_text, .Fill, .Hug, v.style(ui.Style {
+                color: .Some(palette.text_subtle),
+                font: ui_font(11.5, ui.FACE_REGULAR)
+            }))
+        } else {
+            let row_st = v.style(ui.Style {
+                bg: .None,
+                hover_bg: .Some(palette.row_hover_bg),
+                pad: ui.Insets.xy(6.0, 4.0),
+                radius: 4.0
+            })
+            let sel_st = v.style(ui.Style {
+                bg: .Some(palette.accent_soft),
+                hover_bg: .Some(palette.row_hover_bg),
+                border_w: 1.0,
+                border: .Some(palette.accent),
+                pad: ui.Insets.xy(6.0, 4.0),
+                radius: 4.0
+            })
+            let tbl_text_st = v.style(ui.Style {
+                color: .Some(palette.text),
+                font: tabular_font(12.0)
+            })
+            v.col("tables_list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                let has_name: bool = s.selected_table.is_some()
+                let selected_name: str = match s.selected_table.clone() {
+                    .Some(name) => name,
+                    .None => "",
+                }
+                let has_schema: bool = s.selected_schema.is_some()
+                let selected_schema: str = match s.selected_schema.clone() {
+                    .Some(sch) => sch,
+                    .None => "",
+                }
+                for i in 0..filtered.len() {
+                    let .Some(t) = filtered.get_view(i) else { break }
+                    let is_sel: bool = has_name && selected_name == t.name && (!has_schema || selected_schema == t.schema)
+                    let style_id: ui.StyleId = if is_sel { sel_st } else { row_st }
+                    let row_table: TableInfo = TableInfo {
+                        schema: t.schema.clone(),
+                        name: t.name.clone(),
+                        kind: t.kind,
+                        row_estimate: t.row_estimate,
+                    }
+                    let label: str = "${row_table.kind.label()}  ${row_table.qualified_name()}"
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center, style: style_id }, |mut v| {
+                        v.on_click(AppMsg.SelectTable(row_table.clone()))
+                        v.text_box("table_label", label, .Fill, .Hug, tbl_text_st)
+                    })
+                }
+            })
+        }
+        if s.columns.len() > 0u64 {
+            v.text_box("columns_heading", "Columns", .Fill, .Hug, v.style(ui.Style {
+                color: .Some(palette.text_muted),
+                font: ui_font(11.0, ui.FACE_SEMIBOLD)
+            }))
+            let col_st = v.style(ui.Style {
+                color: .Some(palette.text_subtle),
+                font: tabular_font(11.0)
+            })
+            for i in 0..s.columns.len() {
+                let .Some(col) = s.columns.get_view(i) else { break }
+                let label: str = if col.data_type.len() > 0u64 { "${col.name} · ${col.data_type}" } else { col.name.clone() }
+                v.text_box("column_${i}", label, .Fill, .Hug, col_st)
+            }
+        }
+    })
+}
+
+priv fn draw_main_content(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
+    v.col("main_content", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+        draw_editor_pane(mut v, s, palette)
+        draw_results_pane(mut v, s, palette)
+    })
+}
+
+priv fn draw_editor_pane(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
+    v.col("editor_pane", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 6.0,
+        pad: ui.Insets.all(10.0),
+        style: v.style(ui.Style {
+            bg: .Some(palette.bg),
+            border_w: 1.0,
+            border: .Some(palette.border)
+        })
+    }, |mut v| {
+        v.row("editor_header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            v.text_box("editor_heading", "SQL", .Hug, .Hug, v.style(ui.Style {
+                color: .Some(palette.text),
+                font: ui_font(13.0, ui.FACE_SEMIBOLD)
+            }))
+            let metrics: str = "${s.result.elapsed_ms} ms · ${s.result.row_count()} rows · ${s.result.col_count()} cols"
+            v.text_box("editor_metrics", metrics, .Fill, .Hug, v.style(ui.Style {
+                color: .Some(palette.text_muted),
+                font: tabular_font(11.5)
+            }))
+            v.button_styled("run_query", "Run (Cmd+Enter)", v.style(ui.Style {
+                bg: .Some(palette.accent_soft),
+                hover_bg: .Some(palette.row_hover_bg),
+                color: .Some(palette.accent),
+                border_w: 1.0,
+                border: .Some(palette.accent),
+                pad: ui.Insets.xy(12.0, 6.0),
+                radius: 6.0,
+                font: ui_font(12.0, ui.FACE_MEDIUM)
+            }), AppMsg.RunQuery)
+        })
+        v.editor_in_styled("sql_editor", "Write SQL query...", .Fill, .Fixed { pt: 88.0 }, v.style(ui.Style {
+            bg: .Some(palette.editor_bg),
+            color: .Some(palette.text),
+            border_w: 1.0,
+            border: .Some(palette.border),
+            pad: ui.Insets.all(8.0),
+            radius: 4.0,
+            font: mono_font(13.0)
+        }), s.sql_doc, s.sql_pane)
+        v.on_input(|move e| editor_input(move e))
+        draw_sql_preview(mut v, s.sql_text, palette)
+    })
+}
+
+priv fn draw_sql_preview(mut v: ui.View<AppMsg>, sql: str, palette: Palette) {
+    v.scroll("sql_preview", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 56.0 },
+        pad: ui.Insets.xy(10.0, 6.0),
+        style: v.style(ui.Style {
+            bg: .Some(palette.editor_bg),
+            border_w: 1.0,
+            border: .Some(palette.border),
+            radius: 4.0
+        })
+    }, |mut v| {
+        let lines: Vec<str> = sql.lines()
+        if lines.len() == 0u64 {
+            v.text_box("preview_empty", "SQL syntax preview", .Fill, .Hug, v.style(ui.Style {
+                color: .Some(palette.text_subtle),
+                font: mono_font(12.0)
+            }))
+        } else {
+            let lexer = syntax.start("sql")
+            let line_count: u64 = std.num.min<u64>(lines.len(), 12u64)
+            for li in 0..line_count {
+                let line: str = lines[li].clone()
+                let spans: Vec<syntax.Span> = []
+                syntax.lex_line(mut lexer, line, mut spans)
+                v.row_ix(li, ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }, |mut v| {
+                    if spans.len() == 0u64 {
+                        v.text_box("blank", " ", .Hug, .Hug, v.style(ui.Style {
+                            color: .Some(palette.text_subtle),
+                            font: mono_font(12.0)
+                        }))
+                    } else {
+                        for si in 0..spans.len() {
+                            let .Some(sp) = spans.get_view(si) else { break }
+                            let piece: str = ""
+                            if sp.end <= line.len() && sp.start <= sp.end {
+                                piece.push(line[sp.start..sp.end])
+                            }
+                            let tone_color: ui.Color = palette.syntax_color(sp.tone)
+                            v.text_box("tok_${si}", piece, .Hug, .Hug, v.style(ui.Style {
+                                color: .Some(tone_color),
+                                font: mono_font(12.0)
+                            }))
+                        }
+                    }
+                })
+            }
+        }
+    })
+}
+
+priv fn draw_results_pane(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
+    v.col("results_pane", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+        v.row("filter_bar", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 42.0 },
+            align: .Center,
+            gap: 8.0,
+            pad: ui.Insets.xy(10.0, 0.0),
+            style: v.style(ui.Style {
+                bg: .Some(palette.toolbar_bg),
+                border_w: 1.0,
+                border: .Some(palette.border)
+            })
+        }, |mut v| {
+            let field_st: ui.StyleId = v.style(ui.Style {
+                bg: .Some(palette.editor_bg),
+                color: .Some(palette.text),
+                border_w: 1.0,
+                border: .Some(palette.border),
+                pad: ui.Insets.xy(8.0, 5.0),
+                radius: 4.0,
+                font: ui_font(12.0, ui.FACE_REGULAR)
+            })
+            let field_spec: ui.FieldSpec = ui.FieldSpec { style: field_st, h: .Fixed { pt: 30.0 } }
+            v.field("row_filter", "WHERE / row filter...", s.row_filter, field_spec, |move text| AppMsg.RowFilterChanged(move text))
+            v.button_styled("apply_filter", "Apply", v.style(ui.Style {
+                bg: .Some(palette.panel_bg),
+                hover_bg: .Some(palette.row_hover_bg),
+                color: .Some(palette.text),
+                border_w: 1.0,
+                border: .Some(palette.border),
+                pad: ui.Insets.xy(10.0, 5.0),
+                radius: 6.0,
+                font: ui_font(12.0, ui.FACE_MEDIUM)
+            }), AppMsg.ApplyFilter)
+        })
+        draw_grid(mut v, "result_grid", s.result, s.page, s.grid, palette, map_grid_event)
+    })
+}
