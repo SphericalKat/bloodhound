@@ -1,0 +1,557 @@
+namespace bloodhound
+
+priv fn st_text_is(c: CellVal, want: str) -> bool {
+    match c {
+        .Text(s) => s == want,
+        _ => false,
+    }
+}
+
+priv fn st_json_is(c: CellVal, want: str) -> bool {
+    match c {
+        .Json(s) => s == want,
+        _ => false,
+    }
+}
+
+priv fn st_bool_is(c: CellVal, want: bool) -> bool {
+    match c {
+        .Bool(b) => b == want,
+        _ => false,
+    }
+}
+
+priv fn st_int_is(c: CellVal, want: i64) -> bool {
+    match c {
+        .Int(n) => n == want,
+        _ => false,
+    }
+}
+
+priv fn st_float_is(c: CellVal, want: f64) -> bool {
+    match c {
+        .Float(f) => f == want,
+        _ => false,
+    }
+}
+
+priv fn st_blob_is(c: CellVal, want: [u8]) -> bool {
+    match c {
+        .Blob(bytes) => std.bytes.eq(bytes.view_of(), want),
+        _ => false,
+    }
+}
+
+priv fn st_sqlite_readonly_error(src: SqliteSource, sql: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let err: Option<BloodhoundError> = try {
+        let _ = src.exec_sql(sql)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match err {
+        .Some(e) => match e {
+            .ReadOnly(_) => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn st_pg_config_error(spec: ConnectionSpec) -> Option<BloodhoundError> {
+    let out: Option<BloodhoundError> = try {
+        let _ = pg_config_from_spec(spec)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    out
+}
+
+priv fn st_pg_readonly_blocked(sql: str) -> bool {
+    let err: Option<BloodhoundError> = try {
+        pg_check_read_only_sql(sql)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match err {
+        .Some(e) => match e {
+            .ReadOnly(_) => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn st_pg_browse_error(schema: str, table: str, page: PageSpec) -> bool {
+    let r: Result<(), BloodhoundError> = try { let _ = pg_build_browse_sql(schema, table, page)? }
+    match r {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+test "ConnectionSpec Show redacts passwords" {
+    let spec = ConnectionSpec {
+        kind: .Postgres,
+        name: "prod",
+        target: "postgres://alice:s3cr3t!@db.local:5432/app",
+        host: "db.local",
+        port: 5432u16,
+        user: "alice",
+        password: "s3cr3t!",
+        database: "app",
+        read_only: false,
+    }
+    let shown: str = "${spec}"
+    assert shown.contains("<REDACTED>")
+    assert !shown.contains("s3cr3t!")
+    let bare = ConnectionSpec { kind: .Postgres, user: "bob", password: "topsecret", host: "db.local", database: "app" }
+    let bare_shown: str = "${bare}"
+    assert bare_shown.contains("<REDACTED>")
+    assert !bare_shown.contains("topsecret")
+    let plain = ConnectionSpec.file(.Csv, "/tmp/data.csv")
+    let plain_shown: str = "${plain}"
+    assert plain_shown.contains("/tmp/data.csv")
+}
+
+test "CellVal display, JSON encoding, and compare" {
+    assert CellVal.Null.type_tag() == "NULL"
+    assert CellVal.Bool(true).type_tag() == "BOOL"
+    assert CellVal.Int(1i64).type_tag() == "INT"
+    assert CellVal.Float(1.0).type_tag() == "FLOAT"
+    assert CellVal.Text("x").type_tag() == "TEXT"
+    assert CellVal.Json("{}").type_tag() == "JSON"
+    assert CellVal.Blob([1u8]).type_tag() == "BLOB"
+
+    assert CellVal.Null.display_text() == "NULL"
+    assert CellVal.Bool(true).display_text() == "true"
+    assert CellVal.Bool(false).display_text() == "false"
+    assert CellVal.Int(-42i64).display_text() == "-42"
+    assert CellVal.Float(1.5).display_text() == "1.5"
+    assert CellVal.Text("hello").display_text() == "hello"
+    assert CellVal.Json("{\"a\":1}").display_text() == "{\"a\":1}"
+    assert CellVal.Blob([0xdeu8, 0xadu8, 0xbeu8, 0xefu8]).display_text() == "0xdeadbeef"
+    assert CellVal.Blob([]).display_text() == "<0 bytes>"
+
+    assert CellVal.Null.is_null()
+    assert !CellVal.Bool(false).is_null()
+
+    assert CellVal.compare(CellVal.Null, CellVal.Null) == Ordering.Equal
+    assert CellVal.compare(CellVal.Null, CellVal.Bool(false)) == Ordering.Less
+    assert CellVal.compare(CellVal.Bool(false), CellVal.Bool(true)) == Ordering.Less
+    assert CellVal.compare(CellVal.Bool(true), CellVal.Bool(true)) == Ordering.Equal
+    assert CellVal.compare(CellVal.Bool(true), CellVal.Int(-100i64)) == Ordering.Less
+    assert CellVal.compare(CellVal.Int(-1i64), CellVal.Float(0.5)) == Ordering.Less
+    assert CellVal.compare(CellVal.Int(2i64), CellVal.Float(2.0)) == Ordering.Equal
+    assert CellVal.compare(CellVal.Float(2.5), CellVal.Int(3i64)) == Ordering.Less
+    assert CellVal.compare(CellVal.Int(3i64), CellVal.Float(2.5)) == Ordering.Greater
+    assert CellVal.compare(CellVal.Float(2.0), CellVal.Float(2.0)) == Ordering.Equal
+    assert CellVal.compare(CellVal.Float(1.0), CellVal.Text("a")) == Ordering.Less
+    assert CellVal.compare(CellVal.Text("a"), CellVal.Json("a")) == Ordering.Equal
+    assert CellVal.compare(CellVal.Text("b"), CellVal.Text("a")) == Ordering.Greater
+    assert CellVal.compare(CellVal.Json("a"), CellVal.Blob([1u8])) == Ordering.Less
+    assert CellVal.compare(CellVal.Blob([1u8, 2u8]), CellVal.Blob([1u8])) == Ordering.Greater
+    assert CellVal.compare(CellVal.Blob([1u8, 2u8]), CellVal.Blob([1u8, 2u8])) == Ordering.Equal
+
+    let result = QueryResult {
+        columns: [ColumnInfo { name: "v", data_type: "text" }],
+        rows: [
+            RowData {
+                cells: [
+                    CellVal.Null,
+                    CellVal.Bool(true),
+                    CellVal.Int(7i64),
+                    CellVal.Float(1.5),
+                    CellVal.Text("hi"),
+                    CellVal.Json("{\"a\":1}"),
+                    CellVal.Json("not json"),
+                    CellVal.Blob([0xdeu8, 0xadu8, 0xbeu8, 0xefu8]),
+                    CellVal.Float(std.f64.NAN),
+                ],
+            },
+        ],
+        total_rows: .Some(1u64),
+        rows_affected: 0u64,
+        elapsed_ms: 3u64,
+        status_text: "1 rows",
+    }
+    let json: str = result.to_json()
+    assert json.contains("\"columns\":[{\"name\":\"v\",\"data_type\":\"text\",\"nullable\":true,\"is_primary_key\":false,\"default_expr\":null}]")
+    assert json.contains("\"rows\":[[null,true,7,1.5,\"hi\",{\"a\":1},\"not json\",\"0xdeadbeef\",null]]")
+    assert json.contains("\"total_rows\":1")
+    assert json.contains("\"elapsed_ms\":3")
+    assert result.row_count() == 1u64
+    assert result.col_count() == 1u64
+    let empty = QueryResult.empty()
+    assert empty.row_count() == 0u64 && empty.col_count() == 0u64
+}
+
+test "PageSpec pagination helpers" {
+    let p = PageSpec.default()
+    assert p.limit == 100u64 && p.offset == 0u64
+    let next = PageSpec.next_page(p)
+    assert next.offset == 100u64 && next.limit == 100u64
+    let next2 = PageSpec.next_page(next)
+    assert next2.offset == 200u64
+    let back = PageSpec.prev_page(next2)
+    assert back.offset == 100u64
+    let at_zero = PageSpec.prev_page(PageSpec { limit: 25u64, offset: 10u64 })
+    assert at_zero.offset == 0u64
+    assert SortDir.Asc.toggle() is .Desc
+    assert SortDir.Desc.toggle() is .Asc
+    assert SourceKind.Sqlite.label() == "SQLite"
+    assert TableKind.Table.label() == "table"
+    assert TableInfo { schema: "main", name: "users" }.qualified_name() == "main.users"
+}
+
+test "SqliteSource lifecycle and queries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let src = SqliteSource.open(ConnectionSpec.sqlite("/test.db", false))?
+        let setup = src.exec_sql("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN DEFAULT 1, meta JSON, score REAL, avatar BLOB, note TEXT DEFAULT 'none'); CREATE INDEX idx_users_name ON users(name); CREATE VIEW active_users AS SELECT id, name FROM users WHERE active = 1;")?
+        assert setup.columns.len() == 0u64
+        assert setup.rows.len() == 0u64
+
+        let ins = src.exec_sql("INSERT INTO users (name, active, meta, score, avatar, note) VALUES ('Ada', 1, '{\"role\":\"admin\"}', 9.5, X'deadbeef', 'lead')")?
+        assert ins.rows_affected == 1u64
+        let _ = src.exec_sql("INSERT INTO users (name, active, meta, score, avatar, note) VALUES ('Alan', 1, NULL, NULL, NULL, NULL)")?
+        let _ = src.exec_sql("INSERT INTO users (name, active, meta, score, avatar, note) VALUES ('Grace', 0, '{\"role\":\"user\"}', 8.0, X'00ff', 'ops')")?
+        let _ = src.exec_sql("INSERT INTO users (name, active, meta, score, avatar, note) VALUES ('Linus', 1, '{}', 7.25, X'0102', 'eng')")?
+        let _ = src.exec_sql("INSERT INTO users (name, active, meta, score, avatar, note) VALUES ('Margaret', 1, NULL, 6.0, X'', 'apollo')")?
+
+        let tables = src.list_tables()?
+        assert tables.len() == 3u64
+        assert tables[0].name == "users" && tables[0].kind is .Table
+        assert tables[1].name == "active_users" && tables[1].kind is .View
+        assert tables[2].name == "idx_users_name" && tables[2].kind is .Index
+        for t in tables {
+            assert !t.name.starts_with("sqlite_")
+        }
+
+        let cols = src.inspect_columns("users")?
+        assert cols.len() == 7u64
+        assert cols[0].name == "id" && cols[0].data_type == "INTEGER" && cols[0].is_primary_key && cols[0].nullable
+        assert cols[1].name == "name" && cols[1].data_type == "TEXT" && !cols[1].nullable && !cols[1].is_primary_key
+        assert cols[2].name == "active" && cols[2].data_type == "BOOLEAN"
+        assert cols[2].default_expr == .Some("1")
+        assert cols[3].name == "meta" && cols[3].data_type == "JSON"
+        assert cols[4].name == "score" && cols[4].data_type == "REAL"
+        assert cols[5].name == "avatar" && cols[5].data_type == "BLOB"
+        assert cols[6].name == "note" && cols[6].data_type == "TEXT"
+        assert cols[6].default_expr == .Some("'none'")
+
+        let missing: Option<BloodhoundError> = try {
+            let _ = src.inspect_columns("no_such_table")?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        match missing {
+            .Some(e) => match e {
+                .NotFound(_) => (),
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        let ada_page = src.browse_page("users", PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("name = 'Ada'") })?
+        assert ada_page.total_rows == .Some(1u64)
+        assert ada_page.rows.len() == 1u64
+        assert ada_page.columns.len() == 7u64
+        assert ada_page.columns[2].data_type == "BOOLEAN"
+        let ada = ada_page.rows[0].cells
+        assert st_int_is(ada[0], 1i64)
+        assert st_text_is(ada[1], "Ada")
+        assert st_bool_is(ada[2], true)
+        assert st_json_is(ada[3], "{\"role\":\"admin\"}")
+        assert st_float_is(ada[4], 9.5)
+        assert st_blob_is(ada[5], [0xdeu8, 0xadu8, 0xbeu8, 0xefu8])
+        assert st_text_is(ada[6], "lead")
+
+        let alan_page = src.browse_page("users", PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("name = 'Alan'") })?
+        let alan = alan_page.rows[0].cells
+        assert alan[3].is_null() && alan[4].is_null() && alan[5].is_null()
+
+        let page1 = src.browse_page("users", PageSpec { limit: 2u64, offset: 0u64, order_by: .Some("name"), order_dir: .Asc })?
+        assert page1.total_rows == .Some(5u64)
+        assert page1.rows.len() == 2u64
+        assert st_text_is(page1.rows[0].cells[1], "Ada")
+        assert st_text_is(page1.rows[1].cells[1], "Alan")
+
+        let page2 = src.browse_page("users", PageSpec { limit: 2u64, offset: 2u64, order_by: .Some("name"), order_dir: .Asc })?
+        assert page2.total_rows == .Some(5u64)
+        assert page2.rows.len() == 2u64
+        assert st_text_is(page2.rows[0].cells[1], "Grace")
+        assert st_text_is(page2.rows[1].cells[1], "Linus")
+
+        let page_desc = src.browse_page("users", PageSpec { limit: 2u64, offset: 0u64, order_by: .Some("name"), order_dir: .Desc })?
+        assert st_text_is(page_desc.rows[0].cells[1], "Margaret")
+        assert st_text_is(page_desc.rows[1].cells[1], "Linus")
+
+        let inactive = src.browse_page("users", PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("active = 0") })?
+        assert inactive.total_rows == .Some(1u64)
+        assert st_text_is(inactive.rows[0].cells[1], "Grace")
+        assert st_bool_is(inactive.rows[0].cells[2], false)
+
+        let upd = src.exec_sql("UPDATE users SET note = 'updated' WHERE name = 'Ada'")?
+        assert upd.rows_affected == 1u64
+        let del = src.exec_sql("DELETE FROM users WHERE name = 'Alan'")?
+        assert del.rows_affected == 1u64
+        let ret = src.exec_sql("INSERT INTO users (name, active) VALUES ('Edsger', 1) RETURNING id, name")?
+        assert ret.columns.len() == 2u64
+        assert ret.columns[0].name == "id" && ret.columns[1].name == "name"
+        assert ret.rows.len() == 1u64
+        assert st_text_is(ret.rows[0].cells[1], "Edsger")
+
+        let after = src.browse_page("users", PageSpec { limit: 10u64, offset: 0u64 })?
+        assert after.total_rows == .Some(5u64)
+
+        let empty_err: Option<BloodhoundError> = try {
+            let _ = src.exec_sql("   ")?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        match empty_err {
+            .Some(e) => match e {
+                .Sql(_) => (),
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "SqliteSource read-only rejects writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let rw = SqliteSource.open(ConnectionSpec.sqlite("/ro.db", false))?
+        let _ = rw.exec_sql("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")?
+        let _ = rw.exec_sql("INSERT INTO t (name) VALUES ('x')")?
+        let ro = SqliteSource.open(ConnectionSpec.sqlite("/ro.db", true))?
+        let sel = ro.exec_sql("SELECT * FROM t")?
+        assert sel.rows.len() == 1u64
+        assert st_text_is(sel.rows[0].cells[1], "x")
+        assert st_sqlite_readonly_error(ro, "INSERT INTO t (name) VALUES ('y')")
+        assert st_sqlite_readonly_error(ro, "UPDATE t SET name = 'z'")
+        assert st_sqlite_readonly_error(ro, "DELETE FROM t")
+        assert st_sqlite_readonly_error(ro, "DROP TABLE t")
+        assert st_sqlite_readonly_error(ro, "  -- comment\nDELETE FROM t")
+        assert st_sqlite_readonly_error(ro, "/* c */ INSERT INTO t (name) VALUES ('w')")
+
+        let bad_kind = ConnectionSpec { kind: .Csv, target: "/ro.db" }
+        let kind_err: Option<BloodhoundError> = try {
+            let _ = SqliteSource.open(bad_kind)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        match kind_err {
+            .Some(e) => match e {
+                .Config(_) => (),
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        let empty_target = ConnectionSpec { kind: .Sqlite, target: "" }
+        let empty_err: Option<BloodhoundError> = try {
+            let _ = SqliteSource.open(empty_target)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        match empty_err {
+            .Some(e) => match e {
+                .Config(_) => (),
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "PgSource config parsing and redaction" {
+    let url_spec = ConnectionSpec { kind: .Postgres, target: "postgres://alice:s3cr3t!@db.local:5433/app" }
+    let cfg = pg_config_from_spec(url_spec)?
+    assert cfg.host == "db.local" && cfg.port == 5433u16
+    assert cfg.user == "alice" && cfg.password == "s3cr3t!" && cfg.database == "app"
+
+    let override_spec = ConnectionSpec {
+        kind: .Postgres,
+        target: "postgres://alice:s3cr3t!@db.local:5433/app",
+        host: "override.local",
+        password: "newpass",
+    }
+    let cfg2 = pg_config_from_spec(override_spec)?
+    assert cfg2.host == "override.local" && cfg2.password == "newpass" && cfg2.port == 5433u16
+
+    let field_spec = ConnectionSpec {
+        kind: .Postgres,
+        host: "fields.local",
+        port: 6432u16,
+        user: "carol",
+        password: "fieldsecret",
+        database: "warehouse",
+    }
+    let cfg3 = pg_config_from_spec(field_spec)?
+    assert cfg3.host == "fields.local" && cfg3.port == 6432u16 && cfg3.user == "carol"
+    assert cfg3.password == "fieldsecret" && cfg3.database == "warehouse"
+
+    let bad_url = ConnectionSpec { kind: .Postgres, target: "postgres://alice:s3cr3t!@/app" }
+    let bad_err = st_pg_config_error(bad_url)
+    match bad_err {
+        .Some(e) => match e {
+            .Config(m) => {
+                assert m.len() > 0u64
+                assert !m.contains("s3cr3t!")
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+
+    let bad_fields = ConnectionSpec { kind: .Postgres, host: "db.local", user: "", password: "s3cr3t!" }
+    let field_err = st_pg_config_error(bad_fields)
+    match field_err {
+        .Some(e) => match e {
+            .Config(m) => {
+                assert m.len() > 0u64
+                assert !m.contains("s3cr3t!")
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+
+    let source = PgSource.from_spec(url_spec)?
+    assert source.spec.target == "postgres://alice:s3cr3t!@db.local:5433/app"
+}
+
+test "PgSource read-only SQL guard" {
+    let allowed: [str; 6] = [
+        "SELECT 1",
+        "  with x as (select 1) select * from x",
+        "EXPLAIN SELECT 1",
+        "SHOW server_version",
+        "-- comment\nSELECT 1",
+        "/* comment */ SELECT 1",
+    ]
+    for sql in allowed {
+        assert !st_pg_readonly_blocked(sql)
+    }
+    let blocked: [str; 7] = [
+        "INSERT INTO t VALUES (1)",
+        "update t set x = 1",
+        "DELETE FROM t",
+        "DROP TABLE t",
+        "ALTER TABLE t ADD COLUMN x INT",
+        "TRUNCATE t",
+        "-- comment\nDELETE FROM t",
+    ]
+    for sql in blocked {
+        assert st_pg_readonly_blocked(sql)
+    }
+}
+
+test "PgSource browse SQL builder" {
+    let default_sql = pg_build_browse_sql("public", "users", PageSpec.default())?
+    assert default_sql == "SELECT * FROM \"public\".\"users\" LIMIT 100 OFFSET 0"
+
+    let page = PageSpec {
+        limit: 25u64,
+        offset: 50u64,
+        order_by: .Some("col\"x"),
+        order_dir: .Desc,
+        filter_expr: .Some("id > 10"),
+    }
+    let sql = pg_build_browse_sql("public", "weird\"name", page)?
+    assert sql == "SELECT * FROM \"public\".\"weird\"\"name\" WHERE id > 10 ORDER BY \"col\"\"x\" DESC LIMIT 25 OFFSET 50"
+
+    let blank = PageSpec { limit: 5u64, offset: 0u64, filter_expr: .Some("   "), order_by: .Some("  ") }
+    let blank_sql = pg_build_browse_sql("app", "items", blank)?
+    assert blank_sql == "SELECT * FROM \"app\".\"items\" LIMIT 5 OFFSET 0"
+
+    assert st_pg_browse_error("public", "", PageSpec.default())
+    assert st_pg_browse_error("", "users", PageSpec.default())
+}
+
+priv fn st_pg_field(name: str, oid: u32) -> pg.FieldDesc {
+    pg.FieldDesc {
+        name: name.clone(),
+        table_oid: 0u32,
+        col_attr: 0i16,
+        type_oid: oid,
+        type_size: -1i16,
+        type_mod: -1i32,
+        format: 0u16,
+    }
+}
+
+test "PgSource result mapping" {
+    let fields: Vec<pg.FieldDesc> = []
+    fields.push(st_pg_field("ok", pg.BOOL))
+    fields.push(st_pg_field("big", pg.INT8))
+    fields.push(st_pg_field("ratio", pg.FLOAT8))
+    fields.push(st_pg_field("doc", pg.JSONB))
+    fields.push(st_pg_field("raw", pg.BYTEA))
+    fields.push(st_pg_field("label", pg.TEXT))
+    fields.push(st_pg_field("missing", pg.TEXT))
+    fields.push(st_pg_field("amount", pg.NUMERIC))
+
+    let row1: Vec<Option<Vec<u8>>> = []
+    row1.push(.Some(std.bytes.of_str("t")))
+    row1.push(.Some(std.bytes.of_str("9007199254740993")))
+    row1.push(.Some(std.bytes.of_str("3.5")))
+    row1.push(.Some(std.bytes.of_str("{\"a\":1}")))
+    row1.push(.Some(std.bytes.of_str("\\xdeadbeef")))
+    row1.push(.Some(std.bytes.of_str("hello")))
+    row1.push(.None)
+    row1.push(.Some(std.bytes.of_str("12.3400")))
+
+    let row2: Vec<Option<Vec<u8>>> = []
+    row2.push(.Some(std.bytes.of_str("f")))
+    row2.push(.Some(std.bytes.of_str("not-a-number")))
+    row2.push(.Some(std.bytes.of_str("1.25")))
+    row2.push(.Some(std.bytes.of_str("[1,2]")))
+    row2.push(.Some(std.bytes.of_str("\\x00ff")))
+    row2.push(.Some(std.bytes.of_str("")))
+    row2.push(.None)
+    row2.push(.Some(std.bytes.of_str("not-decimal")))
+
+    let rows: Vec<Vec<Option<Vec<u8>>>> = []
+    rows.push(move row1)
+    rows.push(move row2)
+
+    let raw = pg.QueryResult { fields: move fields, rows: move rows, rows_affected: 0i64, command_tag: "SELECT 2" }
+    let qr = pg_result_to_query_result(raw, 7u64)
+    assert qr.elapsed_ms == 7u64
+    assert qr.columns.len() == 8u64
+    assert qr.rows.len() == 2u64
+    assert qr.columns[0].name == "ok" && qr.columns[0].data_type == "boolean"
+    assert qr.columns[1].data_type == "bigint"
+    assert qr.columns[2].data_type == "double precision"
+    assert qr.columns[3].data_type == "jsonb"
+    assert qr.columns[4].data_type == "bytea"
+    assert qr.columns[5].data_type == "text"
+    assert qr.columns[7].data_type == "numeric"
+
+    let c1 = qr.rows[0].cells
+    assert st_bool_is(c1[0], true)
+    assert st_int_is(c1[1], 9007199254740993i64)
+    assert st_float_is(c1[2], 3.5)
+    assert st_json_is(c1[3], "{\"a\":1}")
+    assert st_blob_is(c1[4], [0xdeu8, 0xadu8, 0xbeu8, 0xefu8])
+    assert st_text_is(c1[5], "hello")
+    assert c1[6].is_null()
+    assert st_float_is(c1[7], 12.34)
+
+    let c2 = qr.rows[1].cells
+    assert st_bool_is(c2[0], false)
+    assert st_text_is(c2[1], "not-a-number")
+    assert st_float_is(c2[2], 1.25)
+    assert st_json_is(c2[3], "[1,2]")
+    assert st_blob_is(c2[4], [0x00u8, 0xffu8])
+    assert st_text_is(c2[5], "")
+    assert c2[6].is_null()
+    assert st_text_is(c2[7], "not-decimal")
+}

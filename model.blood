@@ -1,0 +1,471 @@
+namespace bloodhound
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SourceKind {
+    Sqlite,
+    Postgres,
+    Parquet,
+    Csv,
+    Tsv,
+}
+
+pub fn SourceKind.label(k: SourceKind) -> str {
+    match k {
+        .Sqlite => "SQLite",
+        .Postgres => "PostgreSQL",
+        .Parquet => "Parquet",
+        .Csv => "CSV",
+        .Tsv => "TSV",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SortDir {
+    Asc,
+    Desc,
+}
+
+pub fn SortDir.toggle(d: SortDir) -> SortDir {
+    match d {
+        .Asc => .Desc,
+        .Desc => .Asc,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TableKind {
+    Table,
+    View,
+    Index,
+    File,
+}
+
+pub fn TableKind.label(k: TableKind) -> str {
+    match k {
+        .Table => "table",
+        .View => "view",
+        .Index => "index",
+        .File => "file",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ExportFormat {
+    Table,
+    Json,
+    Csv,
+    Tsv,
+}
+
+@derive(Eq, std.Json)
+pub struct ConnectionSpec {
+    pub kind: SourceKind,
+    pub name: str = "",
+    pub target: str = "",
+    pub host: str = "",
+    pub port: u16 = 5432u16,
+    pub user: str = "",
+    pub password: str = "",
+    pub database: str = "",
+    pub read_only: bool = false,
+}
+
+impl std.Show for ConnectionSpec {
+    fn show(x: Self, mut s: str) {
+        s.push("ConnectionSpec { kind: ")
+        std.Show.show(x.kind, mut s)
+        s.push(", name: \"")
+        s.push(x.name)
+        s.push("\", target: \"")
+        s.push(redact_target(x.target))
+        s.push("\", host: \"")
+        s.push(x.host)
+        s.push("\", port: ")
+        s.push_u64(x.port.to_u64())
+        s.push(", user: \"")
+        s.push(x.user)
+        s.push("\", password: \"<REDACTED>\", database: \"")
+        s.push(x.database)
+        s.push("\", read_only: ")
+        std.Show.show(x.read_only, mut s)
+        s.push(" }")
+    }
+}
+
+pub fn ConnectionSpec.sqlite(path: str, read_only: bool) -> ConnectionSpec {
+    ConnectionSpec { kind: .Sqlite, name: path.clone(), target: path.clone(), read_only: read_only }
+}
+
+pub fn ConnectionSpec.file(kind: SourceKind, path: str) -> ConnectionSpec {
+    ConnectionSpec { kind: kind, name: path.clone(), target: path.clone() }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ColumnInfo {
+    pub name: str,
+    pub data_type: str,
+    pub nullable: bool = true,
+    pub is_primary_key: bool = false,
+    pub default_expr: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TableInfo {
+    pub schema: str = "main",
+    pub name: str,
+    pub kind: TableKind = .Table,
+    pub row_estimate: Option<u64> = .None,
+}
+
+pub fn TableInfo.qualified_name(t: TableInfo) -> str {
+    if t.schema.len() == 0u64 { return t.name.clone() }
+    "${t.schema}.${t.name}"
+}
+
+@derive(Eq, Show)
+pub enum CellVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(str),
+    Json(str),
+    Blob(Vec<u8>),
+}
+
+pub fn CellVal.type_tag(c: CellVal) -> str {
+    match c {
+        .Null => "NULL",
+        .Bool(_) => "BOOL",
+        .Int(_) => "INT",
+        .Float(_) => "FLOAT",
+        .Text(_) => "TEXT",
+        .Json(_) => "JSON",
+        .Blob(_) => "BLOB",
+    }
+}
+
+pub fn CellVal.display_text(c: CellVal) -> str {
+    match c {
+        .Null => "NULL",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(i) => {
+            let out: str = ""
+            std.text.push_i64(mut out, i)
+            out
+        },
+        .Float(f) => {
+            let out: str = ""
+            std.Show.show(f, mut out)
+            out
+        },
+        .Text(s) => s.clone(),
+        .Json(s) => s.clone(),
+        .Blob(bytes) => {
+            if bytes.len() == 0u64 { return "<0 bytes>" }
+            let out: str = "0x"
+            std.enc.push_hex(mut out, bytes.view_of(), bytes.len())
+            out
+        },
+    }
+}
+
+pub fn CellVal.is_null(c: CellVal) -> bool {
+    c is .Null
+}
+
+pub fn CellVal.write_json(c: CellVal, mut w: std.json.Writer) {
+    match c {
+        .Null => w.null(),
+        .Bool(b) => w.bool(b),
+        .Int(i) => w.i64(i),
+        .Float(f) => {
+            if std.f64.is_finite(f) { w.f64(f) } else { w.null() }
+        },
+        .Text(s) => w.str(s),
+        .Json(s) => {
+            if json_valid(s) {
+                try { w.raw(s)? } catch { std.json.Bad { .. } => w.str(s) }
+            } else {
+                w.str(s)
+            }
+        },
+        .Blob(_) => w.str(c.display_text()),
+    }
+}
+
+pub fn CellVal.compare(a: CellVal, b: CellVal) -> Ordering {
+    let ra: u64 = cell_rank(a)
+    let rb: u64 = cell_rank(b)
+    if ra < rb { return .Less }
+    if ra > rb { return .Greater }
+    if ra == 0u64 { return .Equal }
+    if ra == 1u64 {
+        let av: bool = match a { .Bool(v) => v, _ => false }
+        let bv: bool = match b { .Bool(v) => v, _ => false }
+        if av == bv { return .Equal }
+        if !av && bv { return .Less }
+        return .Greater
+    }
+    if ra == 2u64 {
+        return match (a, b) {
+            (.Int(x), .Int(y)) => x.cmp(y),
+            (.Float(x), .Float(y)) => cmp_f64(x, y),
+            (.Int(x), .Float(y)) => cmp_int_float(x, y),
+            (.Float(x), .Int(y)) => std.Ordering.reverse(cmp_int_float(y, x)),
+            _ => .Equal,
+        }
+    }
+    if ra == 3u64 {
+        let ab: [u8] = match a {
+            .Text(s) => s,
+            .Json(s) => s,
+            _ => b"",
+        }
+        let bb: [u8] = match b {
+            .Text(s) => s,
+            .Json(s) => s,
+            _ => b"",
+        }
+        return std.bytes.cmp(ab, bb)
+    }
+    let ab: [u8] = match a { .Blob(bytes) => bytes.view_of(), _ => b"" }
+    let bb: [u8] = match b { .Blob(bytes) => bytes.view_of(), _ => b"" }
+    std.bytes.cmp(ab, bb)
+}
+
+@derive(Eq, Show)
+pub struct RowData {
+    pub cells: Vec<CellVal>,
+}
+
+@derive(Eq, Show)
+pub struct QueryResult {
+    pub columns: Vec<ColumnInfo>,
+    pub rows: Vec<RowData>,
+    pub total_rows: Option<u64> = .None,
+    pub rows_affected: u64 = 0u64,
+    pub elapsed_ms: u64 = 0u64,
+    pub status_text: str = "",
+}
+
+pub fn QueryResult.empty() -> QueryResult {
+    QueryResult { columns: [], rows: [] }
+}
+
+pub fn QueryResult.row_count(r: QueryResult) -> u64 {
+    r.rows.len()
+}
+
+pub fn QueryResult.col_count(r: QueryResult) -> u64 {
+    r.columns.len()
+}
+
+pub fn QueryResult.to_json(r: QueryResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("columns")
+    w.begin_array()
+    for c in r.columns {
+        w.begin_object()
+        w.field_str("name", c.name)
+        w.field_str("data_type", c.data_type)
+        w.field_bool("nullable", c.nullable)
+        w.field_bool("is_primary_key", c.is_primary_key)
+        match c.default_expr {
+            .Some(d) => w.field_str("default_expr", d),
+            .None => w.field_null("default_expr"),
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("rows")
+    w.begin_array()
+    for row in r.rows {
+        w.begin_array()
+        for cell in row.cells {
+            CellVal.write_json(cell, mut w)
+        }
+        w.end_array()
+    }
+    w.end_array()
+    match r.total_rows {
+        .Some(n) => w.field_u64("total_rows", n),
+        .None => w.field_null("total_rows"),
+    }
+    w.field_u64("rows_affected", r.rows_affected)
+    w.field_u64("elapsed_ms", r.elapsed_ms)
+    w.field_str("status_text", r.status_text)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PageSpec {
+    pub limit: u64 = 100u64,
+    pub offset: u64 = 0u64,
+    pub order_by: Option<str> = .None,
+    pub order_dir: SortDir = .Asc,
+    pub filter_expr: Option<str> = .None,
+}
+
+pub fn PageSpec.default() -> PageSpec {
+    PageSpec { limit: 100u64, offset: 0u64, order_by: .None, order_dir: .Asc, filter_expr: .None }
+}
+
+pub fn PageSpec.next_page(p: PageSpec) -> PageSpec {
+    PageSpec { offset: p.offset + p.limit, ..p.clone() }
+}
+
+pub fn PageSpec.prev_page(p: PageSpec) -> PageSpec {
+    let off: u64 = if p.offset > p.limit { p.offset - p.limit } else { 0u64 }
+    PageSpec { offset: off, ..p.clone() }
+}
+
+@derive(Eq, Show)
+pub enum BloodhoundError {
+    Io(str),
+    Sql(str),
+    Connection(str),
+    Config(str),
+    Format(str),
+    ReadOnly(str),
+    NotFound(str),
+    Unsupported(str),
+}
+
+pub fn BloodhoundError.message(e: BloodhoundError) -> str {
+    match e {
+        .Io(m) => if m.len() == 0u64 { "File access failed." } else { "File error: ${m}" },
+        .Sql(m) => if m.len() == 0u64 { "Query failed." } else { "Query failed: ${m}" },
+        .Connection(m) => if m.len() == 0u64 { "Connection failed." } else { "Connection failed: ${m}" },
+        .Config(m) => if m.len() == 0u64 { "Invalid setting." } else { "Invalid setting: ${m}" },
+        .Format(m) => if m.len() == 0u64 { "Invalid file format." } else { "Invalid file format: ${m}" },
+        .ReadOnly(m) => if m.len() == 0u64 { "This connection is read-only." } else { m.clone() },
+        .NotFound(m) => if m.len() == 0u64 { "Not found." } else { "Not found: ${m}" },
+        .Unsupported(m) => if m.len() == 0u64 { "This action is not supported." } else { "Not supported: ${m}" },
+    }
+}
+
+priv fn redact_target(raw: str) -> str {
+    let n: u64 = raw.len()
+    if n == 0u64 { return "" }
+    let scheme_pos: u64 = std.text.find_from(raw, "://", 0u64) ?? n
+    let auth_start: u64 = if scheme_pos < n { scheme_pos + 3u64 } else { 0u64 }
+    let slash: u64 = std.text.find_from(raw, "/", auth_start) ?? n
+    let query: u64 = std.text.find_from(raw, "?", auth_start) ?? n
+    let frag: u64 = std.text.find_from(raw, "#", auth_start) ?? n
+    let auth_end: u64 = std.num.min<u64>(std.num.min<u64>(slash, query), frag)
+    let at: u64 = n
+    let pos: u64 = auth_start
+    while pos < n {
+        let hit: u64 = std.text.find_from(raw, "@", pos) ?? n
+        if hit >= n || hit > auth_end { break }
+        at = hit
+        pos = hit + 1u64
+    }
+    if at >= n { return raw.clone() }
+    let colon: u64 = std.text.find_from(raw, ":", auth_start) ?? n
+    if colon >= at { return raw.clone() }
+    let out: str = ""
+    out.push(raw[0u64..(colon + 1u64)])
+    out.push("<REDACTED>")
+    out.push(raw[at..n])
+    out
+}
+
+priv fn cell_rank(c: CellVal) -> u64 {
+    match c {
+        .Null => 0u64,
+        .Bool(_) => 1u64,
+        .Int(_) | .Float(_) => 2u64,
+        .Text(_) | .Json(_) => 3u64,
+        .Blob(_) => 4u64,
+    }
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> Ordering {
+    let an: bool = std.f64.is_nan(a)
+    let bn: bool = std.f64.is_nan(b)
+    if an && bn { return .Equal }
+    if an { return .Less }
+    if bn { return .Greater }
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn cmp_int_float(i: i64, f: f64) -> Ordering {
+    if std.f64.is_nan(f) { return .Greater }
+    if f >= 9223372036854775808.0 { return .Less }
+    if f < -9223372036854775808.0 { return .Greater }
+    let t: f64 = std.f64.trunc(f)
+    let ti: i64 = t.to_i64()
+    if i < ti { return .Less }
+    if i > ti { return .Greater }
+    if f > t { return .Less }
+    if f < t { return .Greater }
+    .Equal
+}
+
+priv fn json_valid(s: str) -> bool {
+    let ok: bool = try {
+        let _ = std.json.Doc.parse(s)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    ok
+}
+
+priv fn decode_utf8_opt(bytes: [u8]) -> Option<str> {
+    let out: Option<str> = try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    out
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    let out: Option<i64> = try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    out
+}
+
+priv fn sql_leading_keyword(sql: str) -> str {
+    let bs: [u8] = sql
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+        } else if b == '-' && i + 1u64 < n && bs[i + 1u64] == '-' {
+            i += 2u64
+            while i < n && bs[i] != '\n' { i += 1u64 }
+        } else if b == '/' && i + 1u64 < n && bs[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(bs[i] == '*' && bs[i + 1u64] == '/') { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+        } else {
+            break
+        }
+    }
+    let start: u64 = i
+    while i < n {
+        let b: u8 = bs[i]
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    let kw: str = ""
+    if i > start { kw.push(sql[start..i]) }
+    std.text.upper(kw)
+}

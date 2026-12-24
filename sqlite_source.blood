@@ -1,0 +1,335 @@
+namespace bloodhound
+
+pub struct SqliteSource {
+    pub path: str,
+    pub read_only: bool = false,
+}
+
+pub fn SqliteSource.open(spec: ConnectionSpec) -> SqliteSource needs { std.sys.Fs } fails { BloodhoundError } {
+    if !(spec.kind is .Sqlite) { fail BloodhoundError.Config("Connection is not a SQLite database") }
+    if spec.target.len() == 0u64 { fail BloodhoundError.Config("SQLite database path is empty") }
+    let src = SqliteSource { path: spec.target.clone(), read_only: spec.read_only }
+    let db = open_sqlite_db(src)?
+    defer bsqlite.Database.close(move db)
+    src
+}
+
+pub fn SqliteSource.list_tables(src: SqliteSource) -> Vec<TableInfo> needs { std.sys.Fs } fails { BloodhoundError } {
+    let db = open_sqlite_db(src)?
+    defer bsqlite.Database.close(move db)
+    let sql: str = "SELECT type, name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND type IN ('table', 'view', 'index') ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 ELSE 2 END, name"
+    let rs = try { db.query(sql)? } catch { e => fail sqlite_error(e, false) }
+    let out: Vec<TableInfo> = []
+    for row in move rs.rows {
+        let kind: TableKind = .Table
+        let name: str = ""
+        let j: u64 = 0u64
+        for v in move row.vals {
+            if j == 0u64 {
+                let t: str = owned_text(move v)
+                if t == "view" { kind = .View } else if t == "index" { kind = .Index } else { kind = .Table }
+            } else if j == 1u64 {
+                name = owned_text(move v)
+            }
+            j += 1u64
+        }
+        if name.len() > 0u64 {
+            out.push(TableInfo { schema: "main", name: move name, kind: kind, row_estimate: .None })
+        }
+    }
+    out
+}
+
+pub fn SqliteSource.inspect_columns(src: SqliteSource, table: str) -> Vec<ColumnInfo> needs { std.sys.Fs } fails { BloodhoundError } {
+    let db = open_sqlite_db(src)?
+    defer bsqlite.Database.close(move db)
+    let quoted: str = quote_sqlite_ident(table)
+    let sql: str = "PRAGMA table_info(${quoted})"
+    let rs = try { db.query(sql)? } catch { e => fail sqlite_error(e, false) }
+    if rs.rows.len() == 0u64 {
+        let exists_sql: str = "SELECT 1 FROM sqlite_schema WHERE name = ? AND type IN ('table', 'view') LIMIT 1"
+        let exists_rs = try { db.query_params(exists_sql, [bsqlite.OwnedVal.text(table)])? } catch { e => fail sqlite_error(e, false) }
+        if exists_rs.rows.len() == 0u64 {
+            fail BloodhoundError.NotFound("Table '${table}' was not found")
+        }
+        return []
+    }
+    let out: Vec<ColumnInfo> = []
+    for row in move rs.rows {
+        let name: str = ""
+        let data_type: str = ""
+        let notnull: bool = false
+        let default_expr: Option<str> = .None
+        let pk: bool = false
+        let j: u64 = 0u64
+        for v in move row.vals {
+            if j == 1u64 {
+                name = owned_text(move v)
+            } else if j == 2u64 {
+                data_type = owned_text(move v)
+            } else if j == 3u64 {
+                notnull = owned_int(move v) != 0i64
+            } else if j == 4u64 {
+                if !v.is_null() { default_expr = .Some(owned_text(move v)) }
+            } else if j == 5u64 {
+                pk = owned_int(move v) > 0i64
+            }
+            j += 1u64
+        }
+        out.push(ColumnInfo {
+            name: move name,
+            data_type: move data_type,
+            nullable: !notnull,
+            is_primary_key: pk,
+            default_expr: move default_expr,
+        })
+    }
+    out
+}
+
+pub fn SqliteSource.browse_page(src: SqliteSource, table: str, page: PageSpec) -> QueryResult needs { std.sys.Fs, std.sys.Clock } fails { BloodhoundError } {
+    let db = open_sqlite_db(src)?
+    defer bsqlite.Database.close(move db)
+    let quoted: str = quote_sqlite_ident(table)
+    let where_sql: str = where_clause(page)
+    let timer = std.time.Timer.start()
+    let count_sql: str = "SELECT COUNT(*) FROM ${quoted}${where_sql}"
+    let count_rs = try { db.query(count_sql)? } catch { e => fail sqlite_error(e, false) }
+    let total: u64 = sqlite_count_value(count_rs)
+    let order_sql: str = order_clause(page)
+    let select_sql: str = "SELECT * FROM ${quoted}${where_sql}${order_sql} LIMIT ${page.limit} OFFSET ${page.offset}"
+    let rs = try { db.query(select_sql)? } catch { e => fail sqlite_error(e, false) }
+    let elapsed: u64 = timer.elapsed_ms()
+    let cols: Vec<ColumnInfo> = columns_from_specs(rs.columns.view_of())
+    let rows: Vec<RowData> = rows_from_rs(move rs.rows, cols.view_of())
+    QueryResult {
+        columns: move cols,
+        rows: move rows,
+        total_rows: .Some(total),
+        elapsed_ms: elapsed,
+    }
+}
+
+pub fn SqliteSource.exec_sql(src: SqliteSource, sql: str) -> QueryResult needs { std.sys.Fs, std.sys.Clock } fails { BloodhoundError } {
+    let q: str = sql.trim()
+    if q.len() == 0u64 { fail BloodhoundError.Sql("SQL query is empty") }
+    if src.read_only { check_sqlite_read_only(q)? }
+    let db = open_sqlite_db(src)?
+    defer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.time.wall_ns())
+    let timer = std.time.Timer.start()
+    let rs_opt: Option<bsqlite.RowSet> = try {
+        .Some(db.returning(q)?)
+    } catch {
+        e => {
+            if e is .Usage {
+                .None
+            } else if src.read_only && e is .Transaction {
+                fail BloodhoundError.ReadOnly("Connection is read-only")
+            } else {
+                fail BloodhoundError.Sql(bsqlite.error_text(e))
+            }
+        }
+    }
+    match rs_opt {
+        .Some(rs) => {
+            let cols: Vec<ColumnInfo> = columns_from_specs(rs.columns.view_of())
+            let affected: u64 = std.num.max<i64>(rs.outcome.changes, 0i64).to_u64()
+            let rows: Vec<RowData> = rows_from_rs(move rs.rows, cols.view_of())
+            let elapsed: u64 = timer.elapsed_ms()
+            let status: str = result_status(cols.len(), rows.len(), affected)
+            QueryResult {
+                columns: move cols,
+                rows: move rows,
+                rows_affected: affected,
+                elapsed_ms: elapsed,
+                status_text: move status,
+            }
+        },
+        .None => {
+            let out = try { db.exec(q)? } catch { e => fail sqlite_error(e, src.read_only) }
+            let affected: u64 = std.num.max<i64>(out.changes, 0i64).to_u64()
+            let elapsed: u64 = timer.elapsed_ms()
+            QueryResult {
+                columns: [],
+                rows: [],
+                rows_affected: affected,
+                elapsed_ms: elapsed,
+                status_text: "${affected} rows affected",
+            }
+        },
+    }
+}
+
+priv fn open_sqlite_db(src: SqliteSource) -> bsqlite.Database needs { std.sys.Fs } fails { BloodhoundError } {
+    if src.read_only {
+        try { bsqlite.Database.open(src.path)? } catch { e => fail BloodhoundError.Connection(bsqlite.error_text(e)) }
+    } else {
+        try { bsqlite.Database.open_rw_trusted(src.path)? } catch { e => fail BloodhoundError.Connection(bsqlite.error_text(e)) }
+    }
+}
+
+priv fn sqlite_error(e: bsqlite.Error, read_only: bool) -> BloodhoundError {
+    if read_only && e is .Transaction { return BloodhoundError.ReadOnly("Connection is read-only") }
+    BloodhoundError.Sql(bsqlite.error_text(e))
+}
+
+priv fn quote_sqlite_ident(name: str) -> str {
+    let out: str = "\""
+    let n: u64 = name.len()
+    let at: u64 = 0u64
+    while at < n {
+        let hit: u64 = std.text.find_from(name, "\"", at) ?? n
+        if hit > at { out.push(name[at..hit]) }
+        if hit >= n { break }
+        out.push("\"\"")
+        at = hit + 1u64
+    }
+    out.push("\"")
+    out
+}
+
+priv fn where_clause(page: PageSpec) -> str {
+    match page.filter_expr {
+        .Some(f) => {
+            let t: str = f.trim()
+            if t.len() > 0u64 { " WHERE ${t}" } else { "" }
+        },
+        .None => "",
+    }
+}
+
+priv fn order_clause(page: PageSpec) -> str {
+    match page.order_by {
+        .Some(col) => {
+            let c: str = col.trim()
+            if c.len() == 0u64 { return "" }
+            let quoted: str = quote_sqlite_ident(c)
+            let dir: str = match page.order_dir {
+                .Asc => "ASC",
+                .Desc => "DESC",
+            }
+            " ORDER BY ${quoted} ${dir}"
+        },
+        .None => "",
+    }
+}
+
+priv fn sqlite_count_value(rs: bsqlite.RowSet) -> u64 {
+    let .Some(cell) = rs.cell(0u64, 0u64) else { return 0u64 }
+    let .Some(n) = cell.as_i64() else { return 0u64 }
+    std.num.max<i64>(n, 0i64).to_u64()
+}
+
+priv fn columns_from_specs(specs: [bsqlite.ColSpec]) -> Vec<ColumnInfo> {
+    let out: Vec<ColumnInfo> = []
+    for c in specs {
+        let default_expr: Option<str> = match c.dflt_text {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
+        out.push(ColumnInfo {
+            name: c.name.clone(),
+            data_type: c.decl.clone(),
+            nullable: !c.not_null,
+            is_primary_key: c.pk,
+            default_expr: move default_expr,
+        })
+    }
+    out
+}
+
+priv fn rows_from_rs(move rows: Vec<bsqlite.OutRow>, cols: [ColumnInfo]) -> Vec<RowData> {
+    let out: Vec<RowData> = []
+    for row in move rows {
+        let cells: Vec<CellVal> = []
+        let j: u64 = 0u64
+        for v in move row.vals {
+            if j < cols.len() {
+                cells.push(sqlite_cell(move v, cols[j].data_type))
+            } else {
+                cells.push(sqlite_cell(move v, ""))
+            }
+            j += 1u64
+        }
+        out.push(RowData { cells: move cells })
+    }
+    out
+}
+
+priv fn sqlite_cell(move v: bsqlite.OwnedVal, decl: str) -> CellVal {
+    match move v {
+        .Null => .Null,
+        .Int(i) => {
+            if decl_contains(decl, "BOOL") && (i == 0i64 || i == 1i64) {
+                .Bool(i != 0i64)
+            } else {
+                .Int(i)
+            }
+        },
+        .Real(f) => .Float(f),
+        .Text(bytes) => {
+            let text: Option<str> = decode_utf8_opt(bytes.view_of())
+            match text {
+                .Some(s) => if decl_contains(decl, "JSON") { .Json(s) } else { .Text(s) },
+                .None => .Blob(move bytes),
+            }
+        },
+        .Blob(bytes) => .Blob(move bytes),
+    }
+}
+
+priv fn decl_contains(decl: str, needle: str) -> bool {
+    std.text.contains(std.text.upper(decl), needle)
+}
+
+priv fn owned_text(move v: bsqlite.OwnedVal) -> str {
+    match move v {
+        .Null => "",
+        .Int(i) => {
+            let s: str = ""
+            std.text.push_i64(mut s, i)
+            s
+        },
+        .Real(f) => {
+            let s: str = ""
+            std.Show.show(f, mut s)
+            s
+        },
+        .Text(bytes) => decode_utf8_opt(bytes.view_of()) ?? "",
+        .Blob(bytes) => {
+            let s: str = "0x"
+            std.enc.push_hex(mut s, bytes.view_of(), bytes.len())
+            s
+        },
+    }
+}
+
+priv fn owned_int(move v: bsqlite.OwnedVal) -> i64 {
+    match move v {
+        .Int(i) => i,
+        .Real(f) => f.to_i64(),
+        .Text(bytes) => {
+            let s: str = decode_utf8_opt(bytes.view_of()) ?? ""
+            parse_i64_opt(s) ?? 0i64
+        },
+        _ => 0i64,
+    }
+}
+
+
+priv fn check_sqlite_read_only(sql: str) -> () fails { BloodhoundError } {
+    let kw: str = sql_leading_keyword(sql)
+    if kw == "INSERT" || kw == "UPDATE" || kw == "DELETE" || kw == "CREATE" || kw == "ALTER"
+        || kw == "DROP" || kw == "REPLACE" || kw == "VACUUM" || kw == "ATTACH" || kw == "DETACH"
+        || kw == "REINDEX"
+    {
+        fail BloodhoundError.ReadOnly("Connection is read-only")
+    }
+}
+
+priv fn result_status(col_count: u64, row_count: u64, affected: u64) -> str {
+    if col_count > 0u64 { return "${row_count} rows" }
+    if affected > 0u64 { return "${affected} rows affected" }
+    "OK"
+}

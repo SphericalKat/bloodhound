@@ -1,0 +1,428 @@
+namespace bloodhound
+
+pub struct PgSource {
+    pub spec: ConnectionSpec,
+}
+
+pub fn PgSource.from_spec(spec: ConnectionSpec) -> PgSource fails { BloodhoundError } {
+    let _ = pg_config_from_spec(spec)?
+    PgSource { spec: spec.clone() }
+}
+
+pub fn PgSource.connect(spec: ConnectionSpec) -> PgSource needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
+    let conn = pg_connect_spec(spec)?
+    defer pg.Conn.close(move conn)
+    PgSource { spec: spec.clone() }
+}
+
+pub fn PgSource.list_tables(src: PgSource) -> Vec<TableInfo> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
+    let conn = pg_connect_spec(src.spec)?
+    defer pg.Conn.close(move conn)
+    if src.spec.read_only { pg_enforce_read_only(mut conn)? }
+    let sql: str = "SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY table_schema, table_name"
+    let raw: pg.QueryResult = pg_last_result(mut conn, sql)?
+    let qr: QueryResult = pg_result_to_query_result(raw, 0u64)
+    let out: Vec<TableInfo> = []
+    for row in move qr.rows {
+        let RowData { cells } = move row
+        let schema: str = match cells.get_cloned(0u64) {
+            .Some(c) => c.display_text(),
+            .None => "",
+        }
+        let name: str = match cells.get_cloned(1u64) {
+            .Some(c) => c.display_text(),
+            .None => "",
+        }
+        let ttype: str = match cells.get_cloned(2u64) {
+            .Some(c) => c.display_text(),
+            .None => "",
+        }
+        if name.len() > 0u64 {
+            let kind: TableKind = if ttype == "VIEW" { .View } else { .Table }
+            out.push(TableInfo { schema: move schema, name: move name, kind: kind, row_estimate: .None })
+        }
+    }
+    out
+}
+
+pub fn PgSource.inspect_columns(src: PgSource, schema: str, table: str) -> Vec<ColumnInfo> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
+    let conn = pg_connect_spec(src.spec)?
+    defer pg.Conn.close(move conn)
+    if src.spec.read_only { pg_enforce_read_only(mut conn)? }
+    let sql: str = "SELECT c.column_name, c.data_type, c.is_nullable, c.column_default, EXISTS (SELECT 1 FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = c.table_schema AND tc.table_name = c.table_name AND kcu.column_name = c.column_name) AS is_pk FROM information_schema.columns c WHERE c.table_schema = $1 AND c.table_name = $2 ORDER BY c.ordinal_position"
+    let raw: pg.QueryResult = try {
+        conn.query(sql, [pg.Param.text(schema), pg.Param.text(table)], 0u64, .None)?
+    } catch {
+        e => fail BloodhoundError.Sql(pg_error_text(e))
+    }
+    let qr: QueryResult = pg_result_to_query_result(raw, 0u64)
+    let out: Vec<ColumnInfo> = []
+    for row in move qr.rows {
+        let RowData { cells } = move row
+        if cells.len() < 5u64 { continue }
+        let name: str = match cells.get_cloned(0u64) {
+            .Some(c) => c.display_text(),
+            .None => "",
+        }
+        let data_type: str = match cells.get_cloned(1u64) {
+            .Some(c) => c.display_text(),
+            .None => "",
+        }
+        let nullable: bool = match cells.get_cloned(2u64) {
+            .Some(c) => match c {
+                .Text(s) => s == "YES",
+                _ => true,
+            },
+            .None => true,
+        }
+        let default_expr: Option<str> = match cells.get_cloned(3u64) {
+            .Some(c) => {
+                if c.is_null() {
+                    .None
+                } else {
+                    let s: str = c.display_text()
+                    .Some(move s)
+                }
+            },
+            .None => .None,
+        }
+        let is_pk: bool = match cells.get_cloned(4u64) {
+            .Some(c) => match c {
+                .Bool(b) => b,
+                _ => false,
+            },
+            .None => false,
+        }
+        out.push(ColumnInfo {
+            name: move name,
+            data_type: move data_type,
+            nullable: nullable,
+            is_primary_key: is_pk,
+            default_expr: move default_expr,
+        })
+    }
+    out
+}
+
+pub fn PgSource.browse_page(src: PgSource, schema: str, table: str, page: PageSpec) -> QueryResult needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
+    let conn = pg_connect_spec(src.spec)?
+    defer pg.Conn.close(move conn)
+    if src.spec.read_only { pg_enforce_read_only(mut conn)? }
+    let browse_sql: str = pg_build_browse_sql(schema, table, page)?
+    let count_sql: str = pg_build_count_sql(schema, table, page)?
+    let timer = std.time.Timer.start()
+    let count_raw: pg.QueryResult = pg_last_result(mut conn, count_sql)?
+    let count_qr: QueryResult = pg_result_to_query_result(count_raw, 0u64)
+    let total: u64 = pg_count_value(count_qr)
+    let browse_raw: pg.QueryResult = pg_last_result(mut conn, browse_sql)?
+    let elapsed: u64 = timer.elapsed_ms()
+    let result: QueryResult = pg_result_to_query_result(browse_raw, elapsed)
+    QueryResult { total_rows: .Some(total), ..result }
+}
+
+pub fn PgSource.exec_sql(src: PgSource, sql: str) -> QueryResult needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
+    let q: str = sql.trim()
+    if q.len() == 0u64 { fail BloodhoundError.Sql("SQL query is empty") }
+    if src.spec.read_only { pg_check_read_only_sql(q)? }
+    let conn = pg_connect_spec(src.spec)?
+    defer pg.Conn.close(move conn)
+    if src.spec.read_only { pg_enforce_read_only(mut conn)? }
+    let timer = std.time.Timer.start()
+    let results: Vec<pg.QueryResult> = try {
+        conn.simple_query(q)?
+    } catch {
+        e => {
+            if src.spec.read_only && pg_is_read_only_error(e) {
+                fail BloodhoundError.ReadOnly("Connection is read-only")
+            }
+            fail BloodhoundError.Sql(pg_error_text(e))
+        }
+    }
+    let elapsed: u64 = timer.elapsed_ms()
+    let raw: pg.QueryResult = pg_take_last(results)
+    pg_result_to_query_result(raw, elapsed)
+}
+
+pub fn pg_config_from_spec(spec: ConnectionSpec) -> pg.Config fails { BloodhoundError } {
+    let is_url: bool = spec.target.starts_with("postgres://") || spec.target.starts_with("postgresql://")
+    let cfg: pg.Config = if is_url {
+        let parsed: pg.Config = try {
+            pg.Config.from_url(spec.target)?
+        } catch {
+            e => fail BloodhoundError.Config(redact_pg_error(e, spec))
+        }
+        if spec.host.len() > 0u64 { parsed.host = spec.host.clone() }
+        if spec.port != 5432u16 { parsed.port = spec.port }
+        if spec.user.len() > 0u64 { parsed.user = spec.user.clone() }
+        if spec.password.len() > 0u64 { parsed.password = spec.password.clone() }
+        if spec.database.len() > 0u64 { parsed.database = spec.database.clone() }
+        parsed
+    } else {
+        pg.Config {
+            host: spec.host.clone(),
+            port: spec.port,
+            user: spec.user.clone(),
+            password: spec.password.clone(),
+            database: spec.database.clone(),
+        }
+    }
+    try { pg.validate_config(cfg)? } catch { e => fail BloodhoundError.Config(redact_pg_error(e, spec)) }
+    cfg
+}
+
+pub fn pg_check_read_only_sql(sql: str) -> () fails { BloodhoundError } {
+    let kw: str = sql_leading_keyword(sql)
+    if kw == "INSERT" || kw == "UPDATE" || kw == "DELETE" || kw == "DROP" || kw == "ALTER"
+        || kw == "TRUNCATE" || kw == "CREATE" || kw == "REPLACE" || kw == "MERGE" || kw == "GRANT"
+        || kw == "REVOKE" || kw == "VACUUM" || kw == "REINDEX" || kw == "COPY" || kw == "CALL"
+        || kw == "DO" || kw == "LOCK" || kw == "COMMENT"
+    {
+        fail BloodhoundError.ReadOnly("Connection is read-only")
+    }
+}
+
+pub fn pg_build_browse_sql(schema: str, table: str, page: PageSpec) -> str fails { BloodhoundError } {
+    let qs: str = pg_quote(schema)?
+    let qt: str = pg_quote(table)?
+    let sql: str = "SELECT * FROM ${qs}.${qt}"
+    let where_sql: str = pg_where_suffix(page)
+    sql.push(where_sql)
+    match page.order_by {
+        .Some(col) => {
+            let c: str = col.trim()
+            if c.len() > 0u64 {
+                let qc: str = pg_quote(c)?
+                let dir: str = match page.order_dir {
+                    .Asc => "ASC",
+                    .Desc => "DESC",
+                }
+                sql.push(" ORDER BY ")
+                sql.push(qc)
+                sql.push(" ")
+                sql.push(dir)
+            }
+        },
+        .None => (),
+    }
+    sql.push(" LIMIT ")
+    sql.push_u64(page.limit)
+    sql.push(" OFFSET ")
+    sql.push_u64(page.offset)
+    sql
+}
+
+pub fn pg_result_to_query_result(raw: pg.QueryResult, elapsed_ms: u64) -> QueryResult {
+    let oids: Vec<u32> = []
+    let columns: Vec<ColumnInfo> = []
+    for f in raw.fields {
+        oids.push(f.type_oid)
+        columns.push(ColumnInfo {
+            name: f.name.clone(),
+            data_type: pg_type_name(f.type_oid),
+            nullable: true,
+            is_primary_key: false,
+            default_expr: .None,
+        })
+    }
+    let rows_out: Vec<RowData> = []
+    for row in raw.rows {
+        let cells: Vec<CellVal> = []
+        let j: u64 = 0u64
+        for val in row {
+            let oid: u32 = if j < oids.len() { oids[j] } else { pg.UNSPECIFIED }
+            cells.push(pg_cell(val, oid))
+            j += 1u64
+        }
+        rows_out.push(RowData { cells: move cells })
+    }
+    let row_count: u64 = rows_out.len()
+    let affected: u64 = std.num.max<i64>(raw.rows_affected, 0i64).to_u64()
+    let status: str = if columns.len() > 0u64 {
+        "${row_count} rows"
+    } else if raw.command_tag.len() > 0u64 {
+        raw.command_tag.clone()
+    } else if affected > 0u64 {
+        "${affected} rows affected"
+    } else {
+        "OK"
+    }
+    QueryResult {
+        columns: move columns,
+        rows: move rows_out,
+        rows_affected: affected,
+        elapsed_ms: elapsed_ms,
+        status_text: move status,
+    }
+}
+
+priv fn pg_connect_spec(spec: ConnectionSpec) -> pg.Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BloodhoundError } {
+    let cfg: pg.Config = pg_config_from_spec(spec)?
+    try { pg.connect(cfg)? } catch { e => fail BloodhoundError.Connection(redact_pg_error(e, spec)) }
+}
+
+priv fn pg_enforce_read_only(mut conn: pg.Conn) -> () needs { std.sys.Net, std.sys.Poll } fails { BloodhoundError } {
+    let _ = try {
+        conn.simple_query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")?
+    } catch {
+        e => fail BloodhoundError.Sql(pg_error_text(e))
+    }
+}
+
+priv fn pg_last_result(mut conn: pg.Conn, sql: str) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { BloodhoundError } {
+    let results: Vec<pg.QueryResult> = try {
+        conn.simple_query(sql)?
+    } catch {
+        e => fail BloodhoundError.Sql(pg_error_text(e))
+    }
+    pg_take_last(results)
+}
+
+priv fn pg_take_last(results: Vec<pg.QueryResult>) -> pg.QueryResult {
+    if results.len() == 0u64 {
+        return pg.QueryResult { fields: [], rows: [], rows_affected: 0i64, command_tag: "" }
+    }
+    match results.get_cloned(results.len() - 1u64) {
+        .Some(r) => r,
+        .None => pg.QueryResult { fields: [], rows: [], rows_affected: 0i64, command_tag: "" },
+    }
+}
+
+priv fn pg_quote(ident: str) -> str fails { BloodhoundError } {
+    try { pg.quote_ident(ident)? } catch { e => fail BloodhoundError.Sql(pg_error_text(e)) }
+}
+
+priv fn pg_where_suffix(page: PageSpec) -> str {
+    match page.filter_expr {
+        .Some(f) => {
+            let t: str = f.trim()
+            if t.len() > 0u64 { " WHERE ${t}" } else { "" }
+        },
+        .None => "",
+    }
+}
+
+priv fn pg_build_count_sql(schema: str, table: str, page: PageSpec) -> str fails { BloodhoundError } {
+    let qs: str = pg_quote(schema)?
+    let qt: str = pg_quote(table)?
+    let sql: str = "SELECT COUNT(*) FROM ${qs}.${qt}"
+    sql.push(pg_where_suffix(page))
+    sql
+}
+
+priv fn pg_count_value(qr: QueryResult) -> u64 {
+    if qr.rows.len() == 0u64 { return 0u64 }
+    let .Some(row) = qr.rows.get_view(0u64) else { return 0u64 }
+    if row.cells.len() == 0u64 { return 0u64 }
+    let .Some(cell) = row.cells.get_view(0u64) else { return 0u64 }
+    match cell {
+        .Int(n) => std.num.max<i64>(n, 0i64).to_u64(),
+        _ => 0u64,
+    }
+}
+
+priv fn pg_cell(val: Option<Vec<u8>>, oid: u32) -> CellVal {
+    let .Some(bytes) = val else { return .Null }
+    let text: Option<str> = decode_utf8_opt(bytes.view_of())
+    if oid == pg.BOOL {
+        return match text {
+            .Some(s) => {
+                if s == "t" || s == "true" || s == "1" { .Bool(true) }
+                else if s == "f" || s == "false" || s == "0" { .Bool(false) }
+                else { .Text(s) }
+            },
+            .None => .Blob(bytes.clone()),
+        }
+    }
+    if oid == pg.INT2 || oid == pg.INT4 || oid == pg.INT8 || oid == pg.OID {
+        return match text {
+            .Some(s) => match parse_i64_opt(s) {
+                .Some(n) => .Int(n),
+                .None => .Text(s),
+            },
+            .None => .Blob(bytes.clone()),
+        }
+    }
+    if oid == pg.FLOAT4 || oid == pg.FLOAT8 || oid == pg.NUMERIC {
+        return match text {
+            .Some(s) => match parse_f64_opt(s) {
+                .Some(f) => .Float(f),
+                .None => .Text(s),
+            },
+            .None => .Blob(bytes.clone()),
+        }
+    }
+    if oid == pg.JSON || oid == pg.JSONB {
+        return match text {
+            .Some(s) => .Json(s),
+            .None => .Blob(bytes.clone()),
+        }
+    }
+    if oid == pg.BYTEA {
+        return match text {
+            .Some(s) => {
+                let decoded: Result<Vec<u8>, pg.Error> = try { pg.decode_bytea_text(s)? }
+                match decoded {
+                    .Ok(b) => .Blob(move b),
+                    .Err(_) => .Text(s),
+                }
+            },
+            .None => .Blob(bytes.clone()),
+        }
+    }
+    match text {
+        .Some(s) => .Text(s),
+        .None => .Blob(bytes.clone()),
+    }
+}
+
+priv fn pg_type_name(oid: u32) -> str {
+    if oid == pg.BOOL { return "boolean" }
+    if oid == pg.INT2 { return "smallint" }
+    if oid == pg.INT4 { return "integer" }
+    if oid == pg.INT8 { return "bigint" }
+    if oid == pg.OID { return "oid" }
+    if oid == pg.FLOAT4 { return "real" }
+    if oid == pg.FLOAT8 { return "double precision" }
+    if oid == pg.NUMERIC { return "numeric" }
+    if oid == pg.JSON { return "json" }
+    if oid == pg.JSONB { return "jsonb" }
+    if oid == pg.BYTEA { return "bytea" }
+    if oid == pg.TEXT { return "text" }
+    if oid == pg.VARCHAR { return "varchar" }
+    if oid == pg.UUID { return "uuid" }
+    if oid == pg.DATE { return "date" }
+    if oid == pg.TIME { return "time" }
+    if oid == pg.TIMESTAMP { return "timestamp" }
+    if oid == pg.TIMESTAMPTZ { return "timestamptz" }
+    if oid == pg.INTERVAL { return "interval" }
+    "text"
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    let out: Option<f64> = try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    out
+}
+
+priv fn pg_is_read_only_error(e: pg.Error) -> bool {
+    match e {
+        .Server(s) => s.code == "25006",
+        _ => false,
+    }
+}
+
+priv fn pg_error_text(e: pg.Error) -> str {
+    let s: str = ""
+    std.Show.show(e, mut s)
+    s
+}
+
+priv fn redact_pg_error(e: pg.Error, spec: ConnectionSpec) -> str {
+    let text: str = pg_error_text(e)
+    if spec.password.len() == 0u64 { return text }
+    text.replace(spec.password, "<REDACTED>")
+}
+
