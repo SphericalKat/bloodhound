@@ -349,3 +349,18 @@ test "keyboard navigation moves selection, scrolls into view, and sync clamps st
     assert app.grid.selected_col == 0u64
     assert !app.grid.inspector_open
 }
+
+test "moving selection to the bottom-edge row scrolls it into view" {
+    let result = gt_result(20u64, 2u64)
+    let grid = GridState.new(0u64, 150.0)
+    grid.sync_result(result)
+    let app = GtApp { result, grid }
+    for _ in 0..6u64 {
+        app.grid.move_selection(app.result, 1i64, 0i64)
+    }
+    match app.grid.selected_row {
+        .Some(r) => assert r == 5u64,
+        .None => assert false,
+    }
+    assert app.grid.vlist.offset() > 0i64
+}

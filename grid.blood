@@ -65,18 +65,15 @@ pub fn GridState.move_selection(mut g: GridState, result: QueryResult, row_delta
     }
     g.selected_row = .Some(new_row)
     g.selected_col = new_col
-    let at: ui.ListAt = g.vlist.shown()
-    if new_row < at.first || new_row >= at.end {
-        let row_units: i64 = ui.engine.units(ROW_HEIGHT_PT)
-        let view_units: i64 = ui.engine.height_units(g.viewport_h)
-        let target: i64 = if new_row < at.first {
-            std.i64.saturating_mul(new_row.to_i64(), row_units)
-        } else {
-            let next: u64 = std.u64.saturating_add(new_row, 1u64)
-            let bottom: i64 = std.i64.saturating_mul(next.to_i64(), row_units)
-            std.i64.saturating_sub(bottom, view_units)
-        }
-        let _ = g.vlist.scroll_to(target)
+    let row_units: i64 = ui.engine.units(ROW_HEIGHT_PT)
+    let view_units: i64 = ui.engine.units(g.viewport_h)
+    let off: i64 = g.vlist.offset()
+    let top: i64 = std.i64.saturating_mul(new_row.to_i64(), row_units)
+    let bottom: i64 = std.i64.saturating_add(top, row_units)
+    if top < off {
+        let _ = g.vlist.scroll_to(top)
+    } else if bottom > std.i64.saturating_add(off, view_units) {
+        let _ = g.vlist.scroll_to(std.i64.saturating_sub(bottom, view_units))
     }
 }
 
@@ -121,7 +118,8 @@ priv fn build_vlist(row_count: u64, viewport_h: f32) -> ui.VList {
     let row_units: i64 = ui.engine.units(ROW_HEIGHT_PT)
     let heights: Vec<i64> = Vec.filled(row_count, row_units)
     let heads: Vec<bool> = Vec.filled(row_count, false)
-    let cap: u64 = if row_count == 0u64 { 4u64 } else { row_count + 4u64 }
+    let grown: u64 = std.u64.saturating_add(row_count, 4u64)
+    let cap: u64 = std.num.min<u64>(grown, std.u64.MAX - 1u64)
     ui.VList.from(cap, 0u64, heights, heads, viewport_h, 0.0)
 }
 
@@ -394,8 +392,17 @@ priv fn draw_cell_value<Msg: std.Clone>(
         .Int(_) | .Float(_) => v.text_box("val", cell.display_text(), .Fill, .Hug, num_st),
         .Text(s) => v.text_box("val", preview_text(s), .Fill, .Hug, txt_st),
         .Json(s) => v.text("val", preview_text(s), json_st),
-        .Blob(_) => v.text("val", preview_text(cell.display_text()), blob_st),
+        .Blob(bytes) => v.text("val", blob_preview(bytes), blob_st),
     }
+}
+
+priv fn blob_preview(bytes: view Vec<u8>) -> str {
+    if bytes.len() == 0u64 { return "<0 bytes>" }
+    let n: u64 = std.num.min<u64>(bytes.len(), 16u64)
+    let out: str = "0x"
+    std.enc.push_hex(mut out, bytes.view_of(), n)
+    if bytes.len() > 16u64 { out.push("...") }
+    out
 }
 
 priv fn preview_text(raw: str) -> str {
@@ -423,8 +430,9 @@ priv fn draw_inspector<Msg: std.Clone>(
     let col_ix: u64 = grid.selected_col
     let .Some(col) = result.columns.get_view(col_ix) else { return }
     let col_name: str = col.name.clone()
-    let meta: str = cell.type_tag()
-    if col.nullable { meta.push(" · nullable") } else { meta.push(" · not null") }
+    let type_tag: str = cell.type_tag()
+    let meta: str = ""
+    if col.nullable { meta.push("nullable") } else { meta.push("not null") }
     if col.is_primary_key { meta.push(" · PK") }
     let coords: str = "Row ${std.u64.saturating_add(row_ix, 1u64)}, column ${std.u64.saturating_add(col_ix, 1u64)}"
     let len_text: str = cell_len_text(cell)
@@ -451,6 +459,14 @@ priv fn draw_inspector<Msg: std.Clone>(
                     font: tabular_font(11.0)
                 }))
             })
+            let pill = palette.cell_pill(cell)
+            v.text_box("inspector_type_pill", type_tag, .Hug, .Hug, v.style(ui.Style {
+                bg: .Some(pill.bg),
+                color: .Some(pill.fg),
+                pad: ui.Insets.xy(6.0, 2.0),
+                radius: 4.0,
+                font: mono_font(11.0)
+            }))
             v.button_styled("close_inspector", "Close", v.style(ui.Style {
                 bg: .Some(palette.panel_bg),
                 hover_bg: .Some(palette.row_hover_bg),
@@ -565,8 +581,17 @@ priv fn full_cell_text(cell: view CellVal) -> str {
         .Int(_) | .Float(_) => cell.display_text(),
         .Text(s) => s.clone(),
         .Json(s) => pretty_json(s),
-        .Blob(_) => cell.display_text(),
+        .Blob(bytes) => blob_full(bytes),
     }
+}
+
+priv fn blob_full(bytes: view Vec<u8>) -> str {
+    if bytes.len() == 0u64 { return "<0 bytes>" }
+    let n: u64 = std.num.min<u64>(bytes.len(), 2048u64)
+    let out: str = "0x"
+    std.enc.push_hex(mut out, bytes.view_of(), n)
+    if bytes.len() > 2048u64 { out.push("...") }
+    out
 }
 
 priv fn pretty_json(raw: str) -> str {
