@@ -93,6 +93,7 @@ test "parse_target rejects invalid targets without leaking passwords" {
     match st_store_config_error("postgres://alice:secret123@/app") {
         .Some(m) => {
             assert m.len() > 0u64
+            assert !m.contains("Config(")
             assert !m.contains("secret123")
         },
         .None => assert false,

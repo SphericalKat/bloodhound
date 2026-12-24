@@ -59,8 +59,7 @@ pub fn redact_uri(uri: str) -> str {
     let sep: u64 = store_uri_scheme_sep(uri)
     if sep >= n { return uri.clone() }
     let auth_start: u64 = sep + 3u64
-    let bounds: (u64, u64) = store_authority_range(uri, auth_start)
-    let auth_end: u64 = bounds.1
+    let auth_end: u64 = store_authority_end(uri, auth_start)
     let last_at: u64 = store_last_at_before(uri, auth_start, auth_end)
     if last_at >= n { return uri.clone() }
     let colon: u64 = std.text.find_from(uri, ":", auth_start) ?? n
@@ -301,9 +300,17 @@ priv fn store_default_profile_name(cfg: pg.Config) -> str {
 }
 
 priv fn store_redact_pg_error(e: pg.Error, raw_url: str) -> str {
-    let text: str = ""
-    std.Show.show(e, mut text)
-    let out: str = text.clone()
+    let out: str = match e {
+        .Config(m) => m.clone(),
+        .Io(m) => m.clone(),
+        .Protocol(m) => m.clone(),
+        .Auth(m) => m.clone(),
+        .Tls(m) => m.clone(),
+        .Codec(m) => m.clone(),
+        .Unsupported(m) => m.clone(),
+        .Server(se) => se.message.clone(),
+        .Closed => "Connection closed",
+    }
     let secrets: Vec<str> = store_uri_password_secrets(raw_url)
     for secret in secrets {
         if secret.len() > 0u64 {
@@ -319,8 +326,7 @@ priv fn store_uri_password_secrets(uri: str) -> Vec<str> {
     let sep: u64 = store_uri_scheme_sep(uri)
     if sep >= n { return out }
     let auth_start: u64 = sep + 3u64
-    let bounds: (u64, u64) = store_authority_range(uri, auth_start)
-    let auth_end: u64 = bounds.1
+    let auth_end: u64 = store_authority_end(uri, auth_start)
     let last_at: u64 = store_last_at_before(uri, auth_start, auth_end)
     if last_at >= n { return out }
     let colon: u64 = std.text.find_from(uri, ":", auth_start) ?? n
@@ -350,13 +356,12 @@ priv fn store_uri_scheme_sep(uri: str) -> u64 {
     std.text.find_from(uri, "://", 0u64) ?? n
 }
 
-priv fn store_authority_range(uri: str, auth_start: u64) -> (u64, u64) {
+priv fn store_authority_end(uri: str, auth_start: u64) -> u64 {
     let n: u64 = uri.len()
     let slash: u64 = std.text.find_from(uri, "/", auth_start) ?? n
     let query: u64 = std.text.find_from(uri, "?", auth_start) ?? n
     let frag: u64 = std.text.find_from(uri, "#", auth_start) ?? n
-    let end: u64 = std.num.min<u64>(std.num.min<u64>(slash, query), frag)
-    (auth_start, end)
+    std.num.min<u64>(std.num.min<u64>(slash, query), frag)
 }
 
 priv fn store_last_at_before(uri: str, start: u64, end: u64) -> u64 {
