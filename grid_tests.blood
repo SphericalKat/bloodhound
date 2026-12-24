@@ -1,0 +1,366 @@
+namespace bloodhound
+
+@derive(Eq, Show)
+priv enum GtMsg {
+    Grid(GridEvent),
+}
+
+priv struct GtApp {
+    result: QueryResult,
+    page: PageSpec = PageSpec.default(),
+    grid: GridState,
+    events: Vec<GridEvent> = [],
+}
+
+priv fn gt_map(move e: GridEvent) -> GtMsg {
+    GtMsg.Grid(move e)
+}
+
+priv fn gt_draw(s: GtApp, mut v: ui.View<GtMsg>) {
+    draw_grid(mut v, "grid", s.result, s.page, s.grid, Palette.dark(), gt_map)
+}
+
+priv fn gt_on(mut s: GtApp, move msg: GtMsg, move cmds: ui.Cmds<GtMsg>) -> ui.Cmds<GtMsg> {
+    match move msg {
+        GtMsg.Grid(e) => match move e {
+            GridEvent.SortColumn { col_name } => {
+                let same: bool = match s.page.order_by {
+                    .Some(n) => n == col_name,
+                    .None => false,
+                }
+                if same {
+                    s.page.order_dir = s.page.order_dir.toggle()
+                } else {
+                    s.page.order_by = .Some(col_name.clone())
+                    s.page.order_dir = .Asc
+                }
+                s.events.push(GridEvent.SortColumn { col_name: col_name })
+            },
+            GridEvent.SelectCell { row, col } => {
+                s.grid.select_cell(s.result, row, col)
+                s.events.push(GridEvent.SelectCell { row, col })
+            },
+            GridEvent.MoveRow { delta } => {
+                s.grid.move_selection(s.result, delta, 0i64)
+                s.events.push(GridEvent.MoveRow { delta })
+            },
+            GridEvent.MoveCol { delta } => {
+                s.grid.move_selection(s.result, 0i64, delta)
+                s.events.push(GridEvent.MoveCol { delta })
+            },
+            GridEvent.CloseInspector => {
+                s.grid.close_inspector()
+                s.events.push(GridEvent.CloseInspector)
+            },
+            GridEvent.NextPage => {
+                s.page = PageSpec.next_page(s.page)
+                s.events.push(GridEvent.NextPage)
+            },
+            GridEvent.PrevPage => {
+                s.page = PageSpec.prev_page(s.page)
+                s.events.push(GridEvent.PrevPage)
+            },
+        }
+    }
+    cmds
+}
+
+priv fn gt_result(rows: u64, cols: u64) -> QueryResult {
+    let columns: Vec<ColumnInfo> = []
+    for c in 0..cols {
+        columns.push(ColumnInfo {
+            name: "col_${c}",
+            data_type: if c == 0u64 { "INT" } else { "TEXT" },
+            is_primary_key: c == 0u64,
+        })
+    }
+    let data: Vec<RowData> = []
+    for r in 0..rows {
+        let cells: Vec<CellVal> = []
+        for c in 0..cols {
+            if c == 0u64 {
+                cells.push(CellVal.Int(r.to_i64()))
+            } else {
+                cells.push(CellVal.Text("row_${r}_cell_${c}"))
+            }
+        }
+        data.push(RowData { cells })
+    }
+    QueryResult { columns, rows: data, total_rows: .Some(rows), elapsed_ms: 12u64 }
+}
+
+priv fn gt_root() -> ui.Id { ui.Id.root().child("grid") }
+priv fn gt_body() -> ui.Id { gt_root().child("body") }
+priv fn gt_table() -> ui.Id { gt_body().child("table") }
+priv fn gt_header() -> ui.Id { gt_table().child("header") }
+priv fn gt_header_col(c: u64) -> ui.Id { gt_header().index(c) }
+priv fn gt_rows() -> ui.Id { gt_table().child("rows") }
+priv fn gt_row(r: u64) -> ui.Id { gt_rows().index(r) }
+priv fn gt_cell(r: u64, c: u64) -> ui.Id { gt_row(r).index(c) }
+priv fn gt_inspector() -> ui.Id { gt_body().child("inspector") }
+priv fn gt_close() -> ui.Id { gt_inspector().child("inspector_header").child("close_inspector") }
+priv fn gt_footer() -> ui.Id { gt_root().child("footer") }
+priv fn gt_prev() -> ui.Id { gt_footer().child("prev_page") }
+priv fn gt_next() -> ui.Id { gt_footer().child("next_page") }
+
+priv fn gt_text(w: ui.Scene<GtMsg>, id: ui.Id) -> str {
+    let .Some(node) = w.slab.v.decl.find(id) else { return "" }
+    let ix: u64 = node.to_u64()
+    let at: u64 = w.slab.v.decl.text_at[ix].to_u64()
+    let len: u64 = w.slab.v.decl.text_len[ix].to_u64()
+    let out: str = ""
+    out.push(std.text.from_utf8_slice(w.slab.v.decl.bytes.view_of()[at..at + len]) ?? "")
+    out
+}
+
+priv fn gt_event_label(e: GridEvent) -> str {
+    match e {
+        GridEvent.SortColumn { col_name } => "sort:${col_name}",
+        GridEvent.SelectCell { row, col } => "select:${row}:${col}",
+        GridEvent.MoveRow { delta } => "move_row:${delta}",
+        GridEvent.MoveCol { delta } => "move_col:${delta}",
+        GridEvent.CloseInspector => "close",
+        GridEvent.NextPage => "next",
+        GridEvent.PrevPage => "prev",
+    }
+}
+
+priv fn gt_last_event(app: GtApp) -> str {
+    let n: u64 = app.events.len()
+    if n == 0u64 { return "" }
+    match app.events.get_view(n - 1u64) {
+        .Some(e) => gt_event_label(e.clone()),
+        .None => "",
+    }
+}
+
+test "theme palettes expose distinct dark and light tokens with full pill and syntax coverage" {
+    let dark = Palette.dark()
+    let light = Palette.light()
+    assert dark.mode is .Dark && light.mode is .Light
+    assert dark.bg != light.bg
+    assert dark.panel_bg != light.panel_bg
+    assert dark.toolbar_bg != light.toolbar_bg
+    assert dark.editor_bg != light.editor_bg
+    assert dark.header_bg != light.header_bg
+    assert dark.row_bg != light.row_bg
+    assert dark.row_alt_bg != light.row_alt_bg
+    assert dark.row_hover_bg != light.row_hover_bg
+    assert dark.row_selected_bg != light.row_selected_bg
+    assert dark.inspector_bg != light.inspector_bg
+    assert dark.border != light.border
+    assert dark.border_strong != light.border_strong
+    assert dark.text != light.text
+    assert dark.text_muted != light.text_muted
+    assert dark.text_subtle != light.text_subtle
+    assert dark.accent != light.accent
+    assert dark.accent_soft != light.accent_soft
+    assert dark.danger != light.danger
+    assert dark.ok != light.ok
+    assert dark.warn != light.warn
+
+    let d2 = Palette.for_mode(.Dark)
+    let l2 = Palette.for_mode(.Light)
+    assert d2.bg == dark.bg && d2.text == dark.text && d2.mode is .Dark
+    assert l2.bg == light.bg && l2.text == light.text && l2.mode is .Light
+
+    assert ThemeMode.Dark.toggle() is .Light
+    assert ThemeMode.Light.toggle() is .Dark
+    assert ThemeMode.Dark.toggle().toggle() is .Dark
+    assert ThemeMode.Dark.label() == "Dark"
+    assert ThemeMode.Light.label() == "Light"
+    assert ThemeMode.Dark.tokens_theme() is ui.tokens.Theme.Dark
+    assert ThemeMode.Light.tokens_theme() is ui.tokens.Theme.Light
+
+    let cells: Vec<CellVal> = [
+        .Null,
+        .Bool(true),
+        .Int(42i64),
+        .Float(3.5),
+        .Text("hello"),
+        .Json("{\"a\":1}"),
+        .Blob([1u8, 2u8]),
+    ]
+    for c in move cells {
+        let pd = dark.cell_pill(c)
+        let pl = light.cell_pill(c)
+        assert pd.bg != pd.fg
+        assert pl.bg != pl.fg
+        assert pd.bg != pl.bg || pd.fg != pl.fg
+    }
+
+    let tones: Vec<syntax.Tone> = [
+        .Plain, .Space, .Keyword, .StringLit, .Comment, .Number, .Type, .Function,
+        .Property, .Parameter, .Variable, .Constant, .Operator, .Punctuation,
+        .Addition, .Deletion, .Info,
+    ]
+    for tone in move tones {
+        let dc = dark.syntax_color(tone)
+        let lc = light.syntax_color(tone)
+        assert dc != lc
+        assert dc != ui.Color.clear()
+        assert lc != ui.Color.clear()
+    }
+    assert dark.syntax_color(.Keyword) != dark.syntax_color(.StringLit)
+    assert light.syntax_color(.Keyword) != light.syntax_color(.Comment)
+    assert tabular_font(12.5).effective_pt() == 12.5
+    assert mono_font(12.0).effective_pt() == 12.0
+    assert ui_font(13.0, ui.FACE_MEDIUM).effective_pt() == 13.0
+}
+
+test "virtualized grid realizes only the visible rows for a 5,000-row result" {
+    let result = gt_result(5000u64, 4u64)
+    let grid = GridState.new(0u64, 400.0)
+    grid.sync_result(result)
+    let app = GtApp { result, grid }
+    let w = ui.Scene.open<GtMsg>(512u64, 900.0, 420.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    assert sh.presented >= 1u64
+    assert w.slab.v.decl.len() < 500u64
+    assert w.control(gt_cell(0u64, 0u64)) is .Some(_)
+    assert w.control(gt_cell(4999u64, 0u64)) is .None
+}
+
+test "clicking a column header emits SortColumn and updates the sort indicator" {
+    let result = gt_result(10u64, 3u64)
+    let grid = GridState.new(0u64, 400.0)
+    grid.sync_result(result)
+    let app = GtApp { result, grid }
+    let w = ui.Scene.open<GtMsg>(512u64, 900.0, 420.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    assert gt_text(w, gt_header_col(1u64).child("col_name")) == "col_1"
+    w.input_with(mut app, ui.Input.Activate { id: gt_header_col(1u64) }, gt_draw, gt_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    assert gt_last_event(app) == "sort:col_1"
+    let sorted: str = match app.page.order_by {
+        .Some(n) => n.clone(),
+        .None => "",
+    }
+    assert sorted == "col_1"
+    assert app.page.order_dir is .Asc
+    assert gt_text(w, gt_header_col(1u64).child("col_name")) == "col_1 ▲"
+    w.input_with(mut app, ui.Input.Activate { id: gt_header_col(1u64) }, gt_draw, gt_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    assert app.page.order_dir is .Desc
+    assert gt_text(w, gt_header_col(1u64).child("col_name")) == "col_1 ▼"
+}
+
+test "clicking a cell opens the slide-over inspector and closing hides it" {
+    let result = gt_result(10u64, 3u64)
+    let grid = GridState.new(0u64, 400.0)
+    grid.sync_result(result)
+    let app = GtApp { result, grid }
+    let w = ui.Scene.open<GtMsg>(512u64, 900.0, 420.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    assert w.control(gt_close()) is .None
+    w.input_with(mut app, ui.Input.Activate { id: gt_cell(2u64, 1u64) }, gt_draw, gt_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    assert app.grid.inspector_open
+    match app.grid.selected_row {
+        .Some(r) => assert r == 2u64,
+        .None => assert false,
+    }
+    assert app.grid.selected_col == 1u64
+    assert gt_last_event(app) == "select:2:1"
+    assert w.control(gt_close()) is .Some(_)
+    assert gt_text(w, gt_inspector().child("detail").child("inspector_value")) == "row_2_cell_1"
+    match app.grid.inspected_cell(app.result) {
+        .Some(cell) => match cell {
+            .Text(s) => assert s == "row_2_cell_1",
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    w.input_with(mut app, ui.Input.Activate { id: gt_close() }, gt_draw, gt_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    assert !app.grid.inspector_open
+    assert gt_last_event(app) == "close"
+    assert w.control(gt_close()) is .None
+
+    w.input_with(mut app, ui.Input.Activate { id: gt_cell(1u64, 0u64) }, gt_draw, gt_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    assert app.grid.inspector_open
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, gt_draw, gt_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    assert !app.grid.inspector_open
+}
+
+test "footer previous and next buttons emit pagination events and update the row range" {
+    let result = gt_result(100u64, 2u64)
+    result.total_rows = .Some(250u64)
+    let grid = GridState.new(0u64, 400.0)
+    grid.sync_result(result)
+    let app = GtApp { result, grid }
+    let w = ui.Scene.open<GtMsg>(512u64, 900.0, 420.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    assert gt_text(w, gt_footer().child("footer_status")) == "Rows 1-100 of 250"
+    w.input_with(mut app, ui.Input.Activate { id: gt_next() }, gt_draw, gt_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    assert app.page.offset == 100u64
+    assert gt_last_event(app) == "next"
+    assert gt_text(w, gt_footer().child("footer_status")) == "Rows 101-200 of 250"
+    w.input_with(mut app, ui.Input.Activate { id: gt_prev() }, gt_draw, gt_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    assert app.page.offset == 0u64
+    assert gt_last_event(app) == "prev"
+    assert gt_text(w, gt_footer().child("footer_status")) == "Rows 1-100 of 250"
+}
+
+test "keyboard navigation moves selection, scrolls into view, and sync clamps stale selection" {
+    let result = gt_result(200u64, 3u64)
+    let grid = GridState.new(0u64, 150.0)
+    grid.sync_result(result)
+    let app = GtApp { result, grid }
+    let w = ui.Scene.open<GtMsg>(512u64, 900.0, 300.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Down, mods: ui.Mods { opt: true } }, gt_draw, gt_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    assert gt_last_event(app) == "move_row:1"
+    match app.grid.selected_row {
+        .Some(r) => assert r == 0u64,
+        .None => assert false,
+    }
+    assert app.grid.selected_col == 0u64
+    assert !app.grid.inspector_open
+
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Right, mods: ui.Mods { opt: true } }, gt_draw, gt_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    assert app.grid.selected_col == 1u64
+
+    for _ in 0..10u64 {
+        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Down, mods: ui.Mods { opt: true } }, gt_draw, gt_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, gt_draw)
+    }
+    match app.grid.selected_row {
+        .Some(r) => assert r == 10u64,
+        .None => assert false,
+    }
+    assert app.grid.vlist.offset() > 0i64
+    assert w.control(gt_cell(10u64, 1u64)) is .Some(_)
+
+    let empty = QueryResult.empty()
+    app.grid.sync_result(empty)
+    assert app.grid.selected_row is .None
+    assert app.grid.selected_col == 0u64
+    assert !app.grid.inspector_open
+}
+
+test "moving selection to the bottom-edge row scrolls it into view" {
+    let result = gt_result(20u64, 2u64)
+    let grid = GridState.new(0u64, 150.0)
+    grid.sync_result(result)
+    let app = GtApp { result, grid }
+    for _ in 0..6u64 {
+        app.grid.move_selection(app.result, 1i64, 0i64)
+    }
+    match app.grid.selected_row {
+        .Some(r) => assert r == 5u64,
+        .None => assert false,
+    }
+    assert app.grid.vlist.offset() > 0i64
+}
