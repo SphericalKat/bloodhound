@@ -1,0 +1,1194 @@
+namespace bloodhound
+
+// --- Test helpers for building Parquet byte fixtures ---
+
+priv const FE_CT_STOP: u8 = 0u8
+priv const FE_CT_BOOL_TRUE: u8 = 1u8
+priv const FE_CT_BOOL_FALSE: u8 = 2u8
+priv const FE_CT_I32: u8 = 5u8
+priv const FE_CT_I64: u8 = 6u8
+priv const FE_CT_BINARY: u8 = 8u8
+priv const FE_CT_LIST: u8 = 9u8
+priv const FE_CT_STRUCT: u8 = 12u8
+
+priv struct FeCol {
+    name: str,
+    pt_code: i32,
+    rep_code: i32,
+    codec: i32,
+    encodings: Vec<i32>,
+    pages: Vec<Vec<u8>>,
+    has_dict: bool,
+    num_values: i64,
+}
+
+priv struct FeRowGroup {
+    num_rows: i64,
+    cols: Vec<FeCol>,
+}
+
+priv struct FeChunkMeta {
+    start: i64,
+    data_off: i64,
+    dict_off: Option<i64>,
+    comp_size: i64,
+    num_values: i64,
+    pt_code: i32,
+    rep_code: i32,
+    codec: i32,
+    encodings: Vec<i32>,
+    name: str,
+}
+
+priv fn fe_push_uvarint(mut b: std.bytes.Bytes, v_in: u64) {
+    let v: u64 = v_in
+    loop {
+        let byte: u8 = (v & 0x7fu64).to_u8()
+        v >>= 7u64
+        if v == 0u64 {
+            b.push_byte(byte)
+            return
+        }
+        b.push_byte(byte | 0x80u8)
+    }
+}
+
+@overflow(wrap)
+priv fn fe_zigzag_i64(n: i64) -> u64 {
+    ((n << 1i64) ^ (n >> 63i64)).to_u64()
+}
+
+priv fn fe_field_hdr(mut b: std.bytes.Bytes, fid: i16, mut last_id: i16, wt: u8) {
+    let delta: i32 = fid.to_i32() - last_id.to_i32()
+    if delta > 0i32 && delta <= 15i32 {
+        b.push_byte(((delta.to_u8() << 4u8) | (wt & 0x0fu8)))
+    } else {
+        b.push_byte(wt & 0x0fu8)
+        fe_push_uvarint(mut b, fe_zigzag_i64(fid.to_i64()))
+    }
+    last_id = fid
+}
+
+priv fn fe_list_hdr(mut b: std.bytes.Bytes, elem_wt: u8, count: u64) {
+    if count < 15u64 {
+        b.push_byte(((count.to_u8() << 4u8) | (elem_wt & 0x0fu8)))
+    } else {
+        b.push_byte(0xf0u8 | (elem_wt & 0x0fu8))
+        fe_push_uvarint(mut b, count)
+    }
+}
+
+priv fn fe_tstr(mut b: std.bytes.Bytes, s: str) {
+    fe_push_uvarint(mut b, s.len())
+    b.push_str(s)
+}
+
+priv fn fe_plain_i64(vals: [i64]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in vals {
+        b.push_u64_le(v.to_u64())
+    }
+    b.into_vec()
+}
+
+priv fn fe_plain_i32(vals: [i32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in vals {
+        b.push_u32_le(v.to_u32())
+    }
+    b.into_vec()
+}
+
+priv fn fe_plain_f32(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in vals {
+        b.push_u32_le(std.f32.to_bits(v))
+    }
+    b.into_vec()
+}
+
+priv fn fe_plain_f64(vals: [f64]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in vals {
+        b.push_u64_le(std.f64.to_bits(v))
+    }
+    b.into_vec()
+}
+
+priv fn fe_plain_byte_arrays(vals: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for s in vals {
+        let bytes: Vec<u8> = std.bytes.of_str(s)
+        b.push_u32_le(bytes.len().to_u32())
+        b.push_bytes(bytes.view_of())
+    }
+    b.into_vec()
+}
+
+priv fn fe_plain_bool(vals: [bool]) -> Vec<u8> {
+    let nbytes: u64 = (vals.len() + 7u64) / 8u64
+    let buf: Vec<u8> = Vec.zeroed_u8(nbytes)
+    let i: u64 = 0u64
+    while i < vals.len() {
+        if vals[i] {
+            let idx: u64 = i / 8u64
+            buf[idx] = buf[idx] | (1u8 << ((i % 8u64).to_u8()))
+        }
+        i += 1u64
+    }
+    buf
+}
+
+priv fn fe_rle_bitpacked(vals: [u64], bw: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let n: u64 = vals.len()
+    if n == 0u64 { return b.into_vec() }
+    let groups: u64 = (n + 7u64) / 8u64
+    fe_push_uvarint(mut b, (groups << 1u64) | 1u64)
+    if bw == 0u64 { return b.into_vec() }
+    let nbytes: u64 = groups * bw
+    let buf: Vec<u8> = Vec.zeroed_u8(nbytes)
+    let i: u64 = 0u64
+    while i < n {
+        let v: u64 = vals[i]
+        let base: u64 = i * bw
+        let j: u64 = 0u64
+        while j < bw {
+            if ((v >> j) & 1u64) != 0u64 {
+                let pos: u64 = base + j
+                let idx: u64 = pos / 8u64
+                buf[idx] = buf[idx] | (1u8 << ((pos % 8u64).to_u8()))
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    b.push_bytes(buf.view_of())
+    b.into_vec()
+}
+
+priv fn fe_def_v1(present: [bool]) -> Vec<u8> {
+    let vals: Vec<u64> = Vec.with_capacity(present.len())
+    for p in present {
+        vals.push(if p { 1u64 } else { 0u64 })
+    }
+    let rle: Vec<u8> = fe_rle_bitpacked(vals.view_of(), 1u64)
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(rle.len().to_u32())
+    b.push_bytes(rle.view_of())
+    b.into_vec()
+}
+
+priv fn fe_snappy_literal(data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let n: u64 = data.len()
+    fe_push_uvarint(mut b, n)
+    if n == 0u64 { return b.into_vec() }
+    if n <= 60u64 {
+        b.push_byte((((n - 1u64) << 2u64) | 0u64).to_u8())
+    } else if n <= 256u64 {
+        b.push_byte(240u8)
+        b.push_byte((n - 1u64).to_u8())
+    } else {
+        b.push_byte(244u8)
+        b.push_byte(((n - 1u64) & 0xffu64).to_u8())
+        b.push_byte((((n - 1u64) >> 8u64) & 0xffu64).to_u8())
+    }
+    b.push_bytes(data)
+    b.into_vec()
+}
+
+priv fn fe_page_v1(uncomp: i32, comp: i32, num_values: i32, enc: i32, def_enc: i32, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let lid: i16 = 0
+    fe_field_hdr(mut b, 1, mut lid, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(0))
+    fe_field_hdr(mut b, 2, mut lid, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(uncomp.to_i64()))
+    fe_field_hdr(mut b, 3, mut lid, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(comp.to_i64()))
+    fe_field_hdr(mut b, 5, mut lid, FE_CT_STRUCT)
+    let dl: i16 = 0
+    fe_field_hdr(mut b, 1, mut dl, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(num_values.to_i64()))
+    fe_field_hdr(mut b, 2, mut dl, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(enc.to_i64()))
+    fe_field_hdr(mut b, 3, mut dl, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(def_enc.to_i64()))
+    fe_field_hdr(mut b, 4, mut dl, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(3))
+    b.push_byte(FE_CT_STOP)
+    b.push_byte(FE_CT_STOP)
+    b.push_bytes(body)
+    b.into_vec()
+}
+
+priv fn fe_page_v2(uncomp: i32, comp: i32, num_values: i32, num_nulls: i32, num_rows: i32, enc: i32, def_len: i32, is_comp: bool, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let lid: i16 = 0
+    fe_field_hdr(mut b, 1, mut lid, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(3))
+    fe_field_hdr(mut b, 2, mut lid, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(uncomp.to_i64()))
+    fe_field_hdr(mut b, 3, mut lid, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(comp.to_i64()))
+    fe_field_hdr(mut b, 8, mut lid, FE_CT_STRUCT)
+    let dl: i16 = 0
+    fe_field_hdr(mut b, 1, mut dl, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(num_values.to_i64()))
+    fe_field_hdr(mut b, 2, mut dl, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(num_nulls.to_i64()))
+    fe_field_hdr(mut b, 3, mut dl, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(num_rows.to_i64()))
+    fe_field_hdr(mut b, 4, mut dl, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(enc.to_i64()))
+    fe_field_hdr(mut b, 5, mut dl, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(def_len.to_i64()))
+    fe_field_hdr(mut b, 6, mut dl, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(0))
+    fe_field_hdr(mut b, 7, mut dl, if is_comp { FE_CT_BOOL_TRUE } else { FE_CT_BOOL_FALSE })
+    b.push_byte(FE_CT_STOP)
+    b.push_byte(FE_CT_STOP)
+    b.push_bytes(body)
+    b.into_vec()
+}
+
+priv fn fe_dict_page(uncomp: i32, comp: i32, num_values: i32, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let lid: i16 = 0
+    fe_field_hdr(mut b, 1, mut lid, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(2))
+    fe_field_hdr(mut b, 2, mut lid, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(uncomp.to_i64()))
+    fe_field_hdr(mut b, 3, mut lid, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(comp.to_i64()))
+    fe_field_hdr(mut b, 7, mut lid, FE_CT_STRUCT)
+    let dl: i16 = 0
+    fe_field_hdr(mut b, 1, mut dl, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(num_values.to_i64()))
+    fe_field_hdr(mut b, 2, mut dl, FE_CT_I32)
+    fe_push_uvarint(mut b, fe_zigzag_i64(0))
+    b.push_byte(FE_CT_STOP)
+    b.push_byte(FE_CT_STOP)
+    b.push_bytes(body)
+    b.into_vec()
+}
+
+priv fn fe_build_parquet(rgs: Vec<FeRowGroup>) -> Vec<u8> {
+    let f = std.bytes.Bytes.new()
+    f.push_str("PAR1")
+    let metas: Vec<Vec<FeChunkMeta>> = []
+    let rg_rows_list: Vec<i64> = []
+    let rg_bytes_list: Vec<i64> = []
+    let total_rows: i64 = 0i64
+    for rg in rgs {
+        let rg_metas: Vec<FeChunkMeta> = []
+        let rg_bytes: i64 = 0i64
+        for col in rg.cols {
+            let start: i64 = f.len().to_i64()
+            let data_off: i64 = 0i64
+            let dict_off: Option<i64> = .None
+            if col.has_dict {
+                dict_off = .Some(f.len().to_i64())
+                if col.pages.len() > 0u64 {
+                    f.push_bytes(col.pages[0u64].view_of())
+                }
+                data_off = f.len().to_i64()
+                let pi: u64 = 1u64
+                while pi < col.pages.len() {
+                    f.push_bytes(col.pages[pi].view_of())
+                    pi += 1u64
+                }
+            } else {
+                data_off = f.len().to_i64()
+                for page in col.pages {
+                    f.push_bytes(page.view_of())
+                }
+            }
+            let comp_size: i64 = f.len().to_i64() - start
+            rg_bytes += comp_size
+            rg_metas.push(FeChunkMeta {
+                start: start,
+                data_off: data_off,
+                dict_off: dict_off,
+                comp_size: comp_size,
+                num_values: col.num_values,
+                pt_code: col.pt_code,
+                rep_code: col.rep_code,
+                codec: col.codec,
+                encodings: col.encodings.clone(),
+                name: col.name.clone(),
+            })
+        }
+        total_rows += rg.num_rows
+        rg_rows_list.push(rg.num_rows)
+        rg_bytes_list.push(rg_bytes)
+        metas.push(move rg_metas)
+    }
+    let ncols: u64 = if metas.len() > 0u64 { metas[0u64].len() } else { 0u64 }
+    let footer_start: u64 = f.len()
+    let flid: i16 = 0
+    fe_field_hdr(mut f, 1, mut flid, FE_CT_I32)
+    fe_push_uvarint(mut f, fe_zigzag_i64(1))
+    fe_field_hdr(mut f, 2, mut flid, FE_CT_LIST)
+    fe_list_hdr(mut f, FE_CT_STRUCT, ncols + 1u64)
+    let sl: i16 = 0
+    fe_field_hdr(mut f, 4, mut sl, FE_CT_BINARY)
+    fe_tstr(mut f, "root")
+    fe_field_hdr(mut f, 5, mut sl, FE_CT_I32)
+    fe_push_uvarint(mut f, fe_zigzag_i64(ncols.to_i64()))
+    f.push_byte(FE_CT_STOP)
+    let c: u64 = 0u64
+    while c < ncols {
+        let sl2: i16 = 0
+        fe_field_hdr(mut f, 1, mut sl2, FE_CT_I32)
+        fe_push_uvarint(mut f, fe_zigzag_i64(metas[0u64][c].pt_code.to_i64()))
+        fe_field_hdr(mut f, 3, mut sl2, FE_CT_I32)
+        fe_push_uvarint(mut f, fe_zigzag_i64(metas[0u64][c].rep_code.to_i64()))
+        fe_field_hdr(mut f, 4, mut sl2, FE_CT_BINARY)
+        fe_tstr(mut f, metas[0u64][c].name)
+        f.push_byte(FE_CT_STOP)
+        c += 1u64
+    }
+    fe_field_hdr(mut f, 3, mut flid, FE_CT_I64)
+    fe_push_uvarint(mut f, fe_zigzag_i64(total_rows))
+    fe_field_hdr(mut f, 4, mut flid, FE_CT_LIST)
+    fe_list_hdr(mut f, FE_CT_STRUCT, metas.len())
+    let rgi: u64 = 0u64
+    while rgi < metas.len() {
+        let rgl: i16 = 0
+        fe_field_hdr(mut f, 1, mut rgl, FE_CT_LIST)
+        fe_list_hdr(mut f, FE_CT_STRUCT, ncols)
+        let ci: u64 = 0u64
+        while ci < ncols {
+            let m = metas[rgi][ci]
+            let ccl: i16 = 0
+            fe_field_hdr(mut f, 2, mut ccl, FE_CT_I64)
+            fe_push_uvarint(mut f, fe_zigzag_i64(m.start))
+            fe_field_hdr(mut f, 3, mut ccl, FE_CT_STRUCT)
+            let cml: i16 = 0
+            fe_field_hdr(mut f, 1, mut cml, FE_CT_I32)
+            fe_push_uvarint(mut f, fe_zigzag_i64(m.pt_code.to_i64()))
+            fe_field_hdr(mut f, 2, mut cml, FE_CT_LIST)
+            fe_list_hdr(mut f, FE_CT_I32, m.encodings.len())
+            for enc in m.encodings {
+                fe_push_uvarint(mut f, fe_zigzag_i64(enc.to_i64()))
+            }
+            fe_field_hdr(mut f, 3, mut cml, FE_CT_LIST)
+            fe_list_hdr(mut f, FE_CT_BINARY, 1u64)
+            fe_tstr(mut f, m.name)
+            fe_field_hdr(mut f, 4, mut cml, FE_CT_I32)
+            fe_push_uvarint(mut f, fe_zigzag_i64(m.codec.to_i64()))
+            fe_field_hdr(mut f, 5, mut cml, FE_CT_I64)
+            fe_push_uvarint(mut f, fe_zigzag_i64(m.num_values))
+            fe_field_hdr(mut f, 6, mut cml, FE_CT_I64)
+            fe_push_uvarint(mut f, fe_zigzag_i64(m.comp_size))
+            fe_field_hdr(mut f, 7, mut cml, FE_CT_I64)
+            fe_push_uvarint(mut f, fe_zigzag_i64(m.comp_size))
+            fe_field_hdr(mut f, 9, mut cml, FE_CT_I64)
+            fe_push_uvarint(mut f, fe_zigzag_i64(m.data_off))
+            match m.dict_off {
+                .Some(d) => {
+                    fe_field_hdr(mut f, 11, mut cml, FE_CT_I64)
+                    fe_push_uvarint(mut f, fe_zigzag_i64(d))
+                },
+                .None => (),
+            }
+            f.push_byte(FE_CT_STOP)
+            f.push_byte(FE_CT_STOP)
+            ci += 1u64
+        }
+        fe_field_hdr(mut f, 2, mut rgl, FE_CT_I64)
+        fe_push_uvarint(mut f, fe_zigzag_i64(rg_bytes_list[rgi]))
+        fe_field_hdr(mut f, 3, mut rgl, FE_CT_I64)
+        fe_push_uvarint(mut f, fe_zigzag_i64(rg_rows_list[rgi]))
+        f.push_byte(FE_CT_STOP)
+        rgi += 1u64
+    }
+    f.push_byte(FE_CT_STOP)
+    let footer_len: u32 = (f.len() - footer_start).to_u32()
+    f.push_u32_le(footer_len)
+    f.push_str("PAR1")
+    f.into_vec()
+}
+
+priv fn fe_fixture_plain() -> Vec<u8> {
+    let id_body: Vec<u8> = fe_plain_i64([1i64, 2i64, 3i64, 4i64])
+    let id_page: Vec<u8> = fe_page_v1(32i32, 32i32, 4i32, 0i32, 3i32, id_body.view_of())
+    let score_body: Vec<u8> = fe_plain_f64([9.5, 8.25, 7.0, 10.0])
+    let score_page: Vec<u8> = fe_page_v1(32i32, 32i32, 4i32, 0i32, 3i32, score_body.view_of())
+    let name_body: Vec<u8> = fe_plain_byte_arrays(["Ada", "Alan", "Grace", "Linus"])
+    let name_page: Vec<u8> = fe_page_v1(name_body.len().to_i32(), name_body.len().to_i32(), 4i32, 0i32, 3i32, name_body.view_of())
+    let cols: Vec<FeCol> = []
+    cols.push(FeCol { name: "id", pt_code: 2i32, rep_code: 0i32, codec: 0i32, encodings: [0i32], pages: [move id_page], has_dict: false, num_values: 4i64 })
+    cols.push(FeCol { name: "score", pt_code: 5i32, rep_code: 0i32, codec: 0i32, encodings: [0i32], pages: [move score_page], has_dict: false, num_values: 4i64 })
+    cols.push(FeCol { name: "name", pt_code: 6i32, rep_code: 0i32, codec: 0i32, encodings: [0i32], pages: [move name_page], has_dict: false, num_values: 4i64 })
+    let rgs: Vec<FeRowGroup> = []
+    rgs.push(FeRowGroup { num_rows: 4i64, cols: move cols })
+    fe_build_parquet(rgs)
+}
+
+priv fn fe_fixture_optional() -> Vec<u8> {
+    let id_body: Vec<u8> = fe_plain_i64([10i64, 20i64, 30i64, 40i64])
+    let id_page: Vec<u8> = fe_page_v1(32i32, 32i32, 4i32, 0i32, 3i32, id_body.view_of())
+    let note_def: Vec<u8> = fe_def_v1([true, false, true, false])
+    let note_vals: Vec<u8> = fe_plain_byte_arrays(["alpha", "gamma"])
+    let note_body: Vec<u8> = Vec.with_capacity(note_def.len() + note_vals.len())
+    note_body.push_bytes(note_def.view_of())
+    note_body.push_bytes(note_vals.view_of())
+    let note_page: Vec<u8> = fe_page_v1(note_body.len().to_i32(), note_body.len().to_i32(), 4i32, 0i32, 3i32, note_body.view_of())
+    let amt_def: Vec<u8> = fe_def_v1([false, true, false, true])
+    let amt_vals: Vec<u8> = fe_plain_i64([5i64, 7i64])
+    let amt_body: Vec<u8> = Vec.with_capacity(amt_def.len() + amt_vals.len())
+    amt_body.push_bytes(amt_def.view_of())
+    amt_body.push_bytes(amt_vals.view_of())
+    let amt_page: Vec<u8> = fe_page_v1(amt_body.len().to_i32(), amt_body.len().to_i32(), 4i32, 0i32, 3i32, amt_body.view_of())
+    let cols: Vec<FeCol> = []
+    cols.push(FeCol { name: "id", pt_code: 2i32, rep_code: 0i32, codec: 0i32, encodings: [0i32], pages: [move id_page], has_dict: false, num_values: 4i64 })
+    cols.push(FeCol { name: "note", pt_code: 6i32, rep_code: 1i32, codec: 0i32, encodings: [0i32], pages: [move note_page], has_dict: false, num_values: 4i64 })
+    cols.push(FeCol { name: "amount", pt_code: 2i32, rep_code: 1i32, codec: 0i32, encodings: [0i32], pages: [move amt_page], has_dict: false, num_values: 4i64 })
+    let rgs: Vec<FeRowGroup> = []
+    rgs.push(FeRowGroup { num_rows: 4i64, cols: move cols })
+    fe_build_parquet(rgs)
+}
+
+priv fn fe_fixture_dictionary() -> Vec<u8> {
+    let id_body: Vec<u8> = fe_plain_i64([1i64, 2i64, 3i64, 4i64, 5i64])
+    let id_page: Vec<u8> = fe_page_v1(40i32, 40i32, 5i32, 0i32, 3i32, id_body.view_of())
+    let label_dict_body: Vec<u8> = fe_plain_byte_arrays(["red", "green", "blue"])
+    let label_dict_page: Vec<u8> = fe_dict_page(label_dict_body.len().to_i32(), label_dict_body.len().to_i32(), 3i32, label_dict_body.view_of())
+    let label_idx: Vec<u8> = fe_rle_bitpacked([0u64, 2u64, 1u64, 2u64, 0u64], 2u64)
+    let label_data_body: Vec<u8> = Vec.with_capacity(1u64 + label_idx.len())
+    label_data_body.push_byte(2u8)
+    label_data_body.push_bytes(label_idx.view_of())
+    let label_data_page: Vec<u8> = fe_page_v1(label_data_body.len().to_i32(), label_data_body.len().to_i32(), 5i32, 8i32, 3i32, label_data_body.view_of())
+    let label_pages: Vec<Vec<u8>> = []
+    label_pages.push(move label_dict_page)
+    label_pages.push(move label_data_page)
+    let kind_dict_body: Vec<u8> = fe_plain_byte_arrays(["a", "bb"])
+    let kind_dict_page: Vec<u8> = fe_dict_page(kind_dict_body.len().to_i32(), kind_dict_body.len().to_i32(), 2i32, kind_dict_body.view_of())
+    let kind_idx: Vec<u8> = fe_rle_bitpacked([0u64, 1u64, 1u64, 0u64, 0u64], 1u64)
+    let kind_data_body: Vec<u8> = Vec.with_capacity(1u64 + kind_idx.len())
+    kind_data_body.push_byte(1u8)
+    kind_data_body.push_bytes(kind_idx.view_of())
+    let kind_data_page: Vec<u8> = fe_page_v1(kind_data_body.len().to_i32(), kind_data_body.len().to_i32(), 5i32, 2i32, 3i32, kind_data_body.view_of())
+    let kind_pages: Vec<Vec<u8>> = []
+    kind_pages.push(move kind_dict_page)
+    kind_pages.push(move kind_data_page)
+    let cols: Vec<FeCol> = []
+    cols.push(FeCol { name: "id", pt_code: 2i32, rep_code: 0i32, codec: 0i32, encodings: [0i32], pages: [move id_page], has_dict: false, num_values: 5i64 })
+    cols.push(FeCol { name: "label", pt_code: 6i32, rep_code: 0i32, codec: 0i32, encodings: [0i32, 8i32], pages: move label_pages, has_dict: true, num_values: 5i64 })
+    cols.push(FeCol { name: "kind", pt_code: 6i32, rep_code: 0i32, codec: 0i32, encodings: [0i32, 2i32], pages: move kind_pages, has_dict: true, num_values: 5i64 })
+    let rgs: Vec<FeRowGroup> = []
+    rgs.push(FeRowGroup { num_rows: 5i64, cols: move cols })
+    fe_build_parquet(rgs)
+}
+
+priv fn fe_fixture_compressed() -> Vec<u8> {
+    let z_body: Vec<u8> = fe_plain_i64([100i64, -200i64, 300i64])
+    let z_comp: Vec<u8> = std.compress.zstd.compress(z_body.view_of())
+    let z_page: Vec<u8> = fe_page_v1(z_body.len().to_i32(), z_comp.len().to_i32(), 3i32, 0i32, 3i32, z_comp.view_of())
+    let s_body: Vec<u8> = fe_plain_byte_arrays(["snappy one", "snappy two", "snappy three"])
+    let s_comp: Vec<u8> = fe_snappy_literal(s_body.view_of())
+    let s_page: Vec<u8> = fe_page_v1(s_body.len().to_i32(), s_comp.len().to_i32(), 3i32, 0i32, 3i32, s_comp.view_of())
+    let g_body: Vec<u8> = fe_plain_f64([1.5, 2.5, 3.5])
+    let g_comp: Vec<u8> = std.compress.gzip.compress(g_body.view_of())
+    let g_page: Vec<u8> = fe_page_v1(g_body.len().to_i32(), g_comp.len().to_i32(), 3i32, 0i32, 3i32, g_comp.view_of())
+    let cols: Vec<FeCol> = []
+    cols.push(FeCol { name: "z", pt_code: 2i32, rep_code: 0i32, codec: 6i32, encodings: [0i32], pages: [move z_page], has_dict: false, num_values: 3i64 })
+    cols.push(FeCol { name: "s", pt_code: 6i32, rep_code: 0i32, codec: 1i32, encodings: [0i32], pages: [move s_page], has_dict: false, num_values: 3i64 })
+    cols.push(FeCol { name: "g", pt_code: 5i32, rep_code: 0i32, codec: 2i32, encodings: [0i32], pages: [move g_page], has_dict: false, num_values: 3i64 })
+    let rgs: Vec<FeRowGroup> = []
+    rgs.push(FeRowGroup { num_rows: 3i64, cols: move cols })
+    fe_build_parquet(rgs)
+}
+
+priv fn fe_fixture_multi_rg() -> Vec<u8> {
+    let id1_body: Vec<u8> = fe_plain_i64([1i64, 2i64])
+    let id1_page: Vec<u8> = fe_page_v1(16i32, 16i32, 2i32, 0i32, 3i32, id1_body.view_of())
+    let name1_body: Vec<u8> = fe_plain_byte_arrays(["Ada", "Alan"])
+    let name1_page: Vec<u8> = fe_page_v1(name1_body.len().to_i32(), name1_body.len().to_i32(), 2i32, 0i32, 3i32, name1_body.view_of())
+    let rg1_cols: Vec<FeCol> = []
+    rg1_cols.push(FeCol { name: "id", pt_code: 2i32, rep_code: 0i32, codec: 0i32, encodings: [0i32], pages: [move id1_page], has_dict: false, num_values: 2i64 })
+    rg1_cols.push(FeCol { name: "name", pt_code: 6i32, rep_code: 0i32, codec: 0i32, encodings: [0i32], pages: [move name1_page], has_dict: false, num_values: 2i64 })
+    let id2_body: Vec<u8> = fe_plain_i64([3i64, 4i64])
+    let id2_page: Vec<u8> = fe_page_v1(16i32, 16i32, 2i32, 0i32, 3i32, id2_body.view_of())
+    let name2_body: Vec<u8> = fe_plain_byte_arrays(["Grace", "Linus"])
+    let name2_page: Vec<u8> = fe_page_v1(name2_body.len().to_i32(), name2_body.len().to_i32(), 2i32, 0i32, 3i32, name2_body.view_of())
+    let rg2_cols: Vec<FeCol> = []
+    rg2_cols.push(FeCol { name: "id", pt_code: 2i32, rep_code: 0i32, codec: 0i32, encodings: [0i32], pages: [move id2_page], has_dict: false, num_values: 2i64 })
+    rg2_cols.push(FeCol { name: "name", pt_code: 6i32, rep_code: 0i32, codec: 0i32, encodings: [0i32], pages: [move name2_page], has_dict: false, num_values: 2i64 })
+    let rgs: Vec<FeRowGroup> = []
+    rgs.push(FeRowGroup { num_rows: 2i64, cols: move rg1_cols })
+    rgs.push(FeRowGroup { num_rows: 2i64, cols: move rg2_cols })
+    fe_build_parquet(rgs)
+}
+
+priv fn fe_fixture_scalars() -> Vec<u8> {
+    let b_body: Vec<u8> = fe_plain_bool([true, false, true])
+    let b_page: Vec<u8> = fe_page_v1(1i32, 1i32, 3i32, 0i32, 3i32, b_body.view_of())
+    let i_body: Vec<u8> = fe_plain_i32([-5i32, 0i32, 42i32])
+    let i_page: Vec<u8> = fe_page_v1(12i32, 12i32, 3i32, 0i32, 3i32, i_body.view_of())
+    let f_body: Vec<u8> = fe_plain_f32([1.5, -2.25, 0.0])
+    let f_page: Vec<u8> = fe_page_v1(12i32, 12i32, 3i32, 0i32, 3i32, f_body.view_of())
+    let cols: Vec<FeCol> = []
+    cols.push(FeCol { name: "flag", pt_code: 0i32, rep_code: 0i32, codec: 0i32, encodings: [0i32], pages: [move b_page], has_dict: false, num_values: 3i64 })
+    cols.push(FeCol { name: "small", pt_code: 1i32, rep_code: 0i32, codec: 0i32, encodings: [0i32], pages: [move i_page], has_dict: false, num_values: 3i64 })
+    cols.push(FeCol { name: "ratio", pt_code: 4i32, rep_code: 0i32, codec: 0i32, encodings: [0i32], pages: [move f_page], has_dict: false, num_values: 3i64 })
+    let rgs: Vec<FeRowGroup> = []
+    rgs.push(FeRowGroup { num_rows: 3i64, cols: move cols })
+    fe_build_parquet(rgs)
+}
+
+priv fn fe_fixture_v2() -> Vec<u8> {
+    let id_body: Vec<u8> = fe_plain_i64([7i64, 8i64])
+    let id_page: Vec<u8> = fe_page_v2(16i32, 16i32, 2i32, 0i32, 2i32, 0i32, 0i32, false, id_body.view_of())
+    let note_def: Vec<u8> = fe_rle_bitpacked([1u64, 0u64], 1u64)
+    let note_vals: Vec<u8> = fe_plain_byte_arrays(["hi"])
+    let note_body: Vec<u8> = Vec.with_capacity(note_def.len() + note_vals.len())
+    note_body.push_bytes(note_def.view_of())
+    note_body.push_bytes(note_vals.view_of())
+    let note_page: Vec<u8> = fe_page_v2(note_body.len().to_i32(), note_body.len().to_i32(), 2i32, 1i32, 2i32, 0i32, note_def.len().to_i32(), false, note_body.view_of())
+    let cols: Vec<FeCol> = []
+    cols.push(FeCol { name: "id", pt_code: 2i32, rep_code: 0i32, codec: 0i32, encodings: [0i32], pages: [move id_page], has_dict: false, num_values: 2i64 })
+    cols.push(FeCol { name: "note", pt_code: 6i32, rep_code: 1i32, codec: 0i32, encodings: [0i32], pages: [move note_page], has_dict: false, num_values: 2i64 })
+    let rgs: Vec<FeRowGroup> = []
+    rgs.push(FeRowGroup { num_rows: 2i64, cols: move cols })
+    fe_build_parquet(rgs)
+}
+
+priv fn fe_parse_err(name: str, bytes: [u8], format: FileFormat) -> Option<BloodhoundError> {
+    let out: Option<BloodhoundError> = try {
+        let _ = FileSource.from_bytes(name, bytes, format)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    out
+}
+
+priv fn fe_is_format(err: Option<BloodhoundError>) -> bool {
+    match err {
+        .Some(e) => match e {
+            .Format(_) => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn fe_is_unsupported(err: Option<BloodhoundError>) -> bool {
+    match err {
+        .Some(e) => match e {
+            .Unsupported(_) => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn fe_text_is(c: CellVal, want: str) -> bool {
+    match c {
+        .Text(s) => s == want,
+        _ => false,
+    }
+}
+
+priv fn fe_int_is(c: CellVal, want: i64) -> bool {
+    match c {
+        .Int(n) => n == want,
+        _ => false,
+    }
+}
+
+priv fn fe_float_is(c: CellVal, want: f64) -> bool {
+    match c {
+        .Float(f) => f == want,
+        _ => false,
+    }
+}
+
+priv fn fe_bool_is(c: CellVal, want: bool) -> bool {
+    match c {
+        .Bool(b) => b == want,
+        _ => false,
+    }
+}
+
+// --- CSV and TSV tests ---
+
+test "CSV parsing handles quotes, BOM, types, nulls, filters, sort, and paging" {
+    let text: str = "id,name,score,active,note\n1,\"Ada, A.\",9.5,true,\"line1\nline2\"\n2,\"Alan \"\"The Boss\"\"\",8.25,FALSE,\n3,Grace,,true,\"comma, \"\"quoted\"\" text\"\n4,Linus,7.0,true,plain\n"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(0xefu8)
+    bytes.push_byte(0xbbu8)
+    bytes.push_byte(0xbfu8)
+    bytes.push_str(text)
+    let src = FileSource.from_bytes("/tmp/people.csv", bytes.view_of(), .Csv)?
+    let info = src.table_info()
+    assert info.name == "people" && info.kind is .File && info.row_estimate == .Some(4u64)
+    assert src.format is .Csv
+    assert src.path == "/tmp/people.csv"
+
+    let cols = src.columns()
+    assert cols.len() == 5u64
+    assert cols[0].name == "id" && cols[0].data_type == "INTEGER"
+    assert cols[1].name == "name" && cols[1].data_type == "TEXT"
+    assert cols[2].name == "score" && cols[2].data_type == "FLOAT"
+    assert cols[3].name == "active" && cols[3].data_type == "BOOLEAN"
+    assert cols[4].name == "note" && cols[4].data_type == "TEXT"
+
+    let page = src.browse_page(PageSpec.default())
+    assert page.total_rows == .Some(4u64)
+    assert page.columns.len() == 5u64
+    assert page.rows.len() == 4u64
+
+    let r0 = page.rows[0].cells
+    assert fe_int_is(r0[0], 1i64)
+    assert fe_text_is(r0[1], "Ada, A.")
+    assert fe_float_is(r0[2], 9.5)
+    assert fe_bool_is(r0[3], true)
+    assert fe_text_is(r0[4], "line1\nline2")
+
+    let r1 = page.rows[1].cells
+    assert fe_int_is(r1[0], 2i64)
+    assert fe_text_is(r1[1], "Alan \"The Boss\"")
+    assert fe_float_is(r1[2], 8.25)
+    assert fe_bool_is(r1[3], false)
+    assert r1[4].is_null()
+
+    let r2 = page.rows[2].cells
+    assert fe_text_is(r2[1], "Grace")
+    assert r2[2].is_null()
+    assert fe_bool_is(r2[3], true)
+    assert fe_text_is(r2[4], "comma, \"quoted\" text")
+
+    let r3 = page.rows[3].cells
+    assert fe_text_is(r3[1], "Linus")
+    assert fe_float_is(r3[2], 7.0)
+    assert fe_text_is(r3[4], "plain")
+
+    let ada = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("name = 'Ada, A.'") })
+    assert ada.total_rows == .Some(1u64) && fe_int_is(ada.rows[0].cells[0], 1i64)
+
+    let active = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("active = true") })
+    assert active.total_rows == .Some(3u64)
+
+    let ge3 = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("id >= 3") })
+    assert ge3.total_rows == .Some(2u64)
+    assert fe_int_is(ge3.rows[0].cells[0], 3i64) && fe_int_is(ge3.rows[1].cells[0], 4i64)
+
+    let gt8 = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("score > 8") })
+    assert gt8.total_rows == .Some(2u64)
+
+    let le8 = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("score <= 8") })
+    assert le8.total_rows == .Some(1u64) && fe_int_is(le8.rows[0].cells[0], 4i64)
+
+    let ne2 = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("id != 2") })
+    assert ne2.total_rows == .Some(3u64)
+
+    let contains = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("name CONTAINS 'a'") })
+    assert contains.total_rows == .Some(3u64)
+
+    let ci_eq = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("name = 'ada, a.'") })
+    assert ci_eq.total_rows == .Some(1u64)
+
+    let search_name = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("grace") })
+    assert search_name.total_rows == .Some(1u64) && fe_int_is(search_name.rows[0].cells[0], 3i64)
+
+    let search_note = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("LINE2") })
+    assert search_note.total_rows == .Some(1u64) && fe_int_is(search_note.rows[0].cells[0], 1i64)
+
+    let search_num = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("8.25") })
+    assert search_num.total_rows == .Some(1u64) && fe_int_is(search_num.rows[0].cells[0], 2i64)
+
+    let asc = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, order_by: .Some("name"), order_dir: .Asc })
+    assert fe_int_is(asc.rows[0].cells[0], 1i64)
+    assert fe_int_is(asc.rows[1].cells[0], 2i64)
+    assert fe_int_is(asc.rows[2].cells[0], 3i64)
+    assert fe_int_is(asc.rows[3].cells[0], 4i64)
+
+    let desc = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, order_by: .Some("name"), order_dir: .Desc })
+    assert fe_int_is(desc.rows[0].cells[0], 4i64)
+    assert fe_int_is(desc.rows[3].cells[0], 1i64)
+
+    let by_id_desc = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, order_by: .Some("id"), order_dir: .Desc })
+    assert fe_int_is(by_id_desc.rows[0].cells[0], 4i64)
+    assert fe_int_is(by_id_desc.rows[3].cells[0], 1i64)
+
+    let p1 = src.browse_page(PageSpec { limit: 2u64, offset: 0u64, order_by: .Some("id"), order_dir: .Asc })
+    assert p1.total_rows == .Some(4u64) && p1.rows.len() == 2u64
+    assert fe_int_is(p1.rows[0].cells[0], 1i64) && fe_int_is(p1.rows[1].cells[0], 2i64)
+
+    let p2 = src.browse_page(PageSpec { limit: 2u64, offset: 2u64, order_by: .Some("id"), order_dir: .Asc })
+    assert p2.total_rows == .Some(4u64) && p2.rows.len() == 2u64
+    assert fe_int_is(p2.rows[0].cells[0], 3i64) && fe_int_is(p2.rows[1].cells[0], 4i64)
+
+    let past_end = src.browse_page(PageSpec { limit: 2u64, offset: 10u64 })
+    assert past_end.total_rows == .Some(4u64) && past_end.rows.len() == 0u64
+
+    let zero_limit = src.browse_page(PageSpec { limit: 0u64, offset: 0u64 })
+    assert zero_limit.total_rows == .Some(4u64) && zero_limit.rows.len() == 0u64
+
+    let unknown_order = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, order_by: .Some("missing"), order_dir: .Desc })
+    assert fe_int_is(unknown_order.rows[0].cells[0], 1i64)
+}
+
+test "TSV parsing uses tabs and quotes embedded tabs" {
+    let text: str = "id\tlabel\tvalue\n1\t\"tab\there\"\t10\n2\tplain\t20.5\n"
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let src = FileSource.from_bytes("/tmp/data.tsv", bytes.view_of(), .Tsv)?
+    assert src.format is .Tsv
+    let info = src.table_info()
+    assert info.name == "data" && info.kind is .File
+    let cols = src.columns()
+    assert cols.len() == 3u64
+    assert cols[0].data_type == "INTEGER"
+    assert cols[1].data_type == "TEXT"
+    assert cols[2].data_type == "FLOAT"
+    let page = src.browse_page(PageSpec.default())
+    assert page.total_rows == .Some(2u64)
+    assert fe_int_is(page.rows[0].cells[0], 1i64)
+    assert fe_text_is(page.rows[0].cells[1], "tab\there")
+    assert fe_float_is(page.rows[0].cells[2], 10.0)
+    assert fe_text_is(page.rows[1].cells[1], "plain")
+    assert fe_float_is(page.rows[1].cells[2], 20.5)
+}
+
+test "CSV generates missing headers and pads ragged rows" {
+    let text: str = "a,,c\n1,2\n3,4,5,6\n"
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let src = FileSource.from_bytes("/tmp/ragged.csv", bytes.view_of(), .Csv)?
+    let cols = src.columns()
+    assert cols.len() == 4u64
+    assert cols[0].name == "a"
+    assert cols[1].name == "column_2"
+    assert cols[2].name == "c"
+    assert cols[3].name == "column_4"
+    let page = src.browse_page(PageSpec.default())
+    assert page.rows.len() == 2u64
+    let r0 = page.rows[0].cells
+    assert r0.len() == 4u64
+    assert fe_int_is(r0[0], 1i64) && fe_int_is(r0[1], 2i64)
+    assert r0[2].is_null() && r0[3].is_null()
+    let r1 = page.rows[1].cells
+    assert fe_int_is(r1[2], 5i64) && fe_int_is(r1[3], 6i64)
+}
+
+test "FileSource.open reads CSV and Parquet from the filesystem" {
+    provide { std.sys.MemFs } {
+        let csv_text: str = "id,name\n1,Ada\n2,Grace\n"
+        let csv_bytes: Vec<u8> = std.bytes.of_str(csv_text)
+        std.sys.Fs.write("/people.csv", csv_bytes)?
+        let csv_src = FileSource.open("/people.csv", .Csv)?
+        assert csv_src.table_info().name == "people"
+        let csv_page = csv_src.browse_page(PageSpec { limit: 10u64, offset: 0u64, order_by: .Some("id"), order_dir: .Desc })
+        assert csv_page.total_rows == .Some(2u64)
+        assert fe_int_is(csv_page.rows[0].cells[0], 2i64)
+        assert fe_text_is(csv_page.rows[0].cells[1], "Grace")
+
+        let pq_bytes: Vec<u8> = fe_fixture_plain()
+        std.sys.Fs.write("/people.parquet", pq_bytes)?
+        let pq_src = FileSource.open("/people.parquet", .Parquet)?
+        assert pq_src.table_info().name == "people"
+        assert pq_src.table_info().row_estimate == .Some(4u64)
+        let pq_page = pq_src.browse_page(PageSpec { limit: 2u64, offset: 1u64, order_by: .Some("id"), order_dir: .Asc })
+        assert pq_page.total_rows == .Some(4u64)
+        assert pq_page.rows.len() == 2u64
+        assert fe_int_is(pq_page.rows[0].cells[0], 2i64)
+        assert fe_text_is(pq_page.rows[0].cells[2], "Alan")
+        assert fe_int_is(pq_page.rows[1].cells[0], 3i64)
+    }
+}
+
+// --- Parquet tests ---
+
+test "Parquet plain columns decode, filter, sort, and page" {
+    let bytes: Vec<u8> = fe_fixture_plain()
+    let src = FileSource.from_bytes("/tmp/plain.parquet", bytes.view_of(), .Parquet)?
+    assert src.format is .Parquet
+    let info = src.table_info()
+    assert info.name == "plain" && info.kind is .File && info.row_estimate == .Some(4u64)
+    let cols = src.columns()
+    assert cols.len() == 3u64
+    assert cols[0].name == "id" && cols[0].data_type == "INT64" && !cols[0].nullable
+    assert cols[1].name == "score" && cols[1].data_type == "DOUBLE" && !cols[1].nullable
+    assert cols[2].name == "name" && cols[2].data_type == "BYTE_ARRAY" && !cols[2].nullable
+
+    let all = src.browse_page(PageSpec.default())
+    assert all.total_rows == .Some(4u64)
+    assert all.rows.len() == 4u64
+    assert fe_int_is(all.rows[0].cells[0], 1i64)
+    assert fe_float_is(all.rows[0].cells[1], 9.5)
+    assert fe_text_is(all.rows[0].cells[2], "Ada")
+    assert fe_text_is(all.rows[3].cells[2], "Linus")
+    assert fe_float_is(all.rows[3].cells[1], 10.0)
+
+    let by_name = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("name CONTAINS 'a'") })
+    assert by_name.total_rows == .Some(3u64)
+
+    let score_filter = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("score >= 8"), order_by: .Some("id"), order_dir: .Asc })
+    assert score_filter.total_rows == .Some(3u64)
+    assert fe_int_is(score_filter.rows[0].cells[0], 1i64)
+    assert fe_int_is(score_filter.rows[1].cells[0], 2i64)
+    assert fe_int_is(score_filter.rows[2].cells[0], 4i64)
+
+    let search = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("LINUS") })
+    assert search.total_rows == .Some(1u64) && fe_int_is(search.rows[0].cells[0], 4i64)
+
+    let desc = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, order_by: .Some("score"), order_dir: .Desc })
+    assert fe_int_is(desc.rows[0].cells[0], 4i64)
+    assert fe_int_is(desc.rows[1].cells[0], 1i64)
+    assert fe_int_is(desc.rows[2].cells[0], 2i64)
+    assert fe_int_is(desc.rows[3].cells[0], 3i64)
+
+    let page = src.browse_page(PageSpec { limit: 2u64, offset: 1u64, order_by: .Some("id"), order_dir: .Asc })
+    assert page.total_rows == .Some(4u64)
+    assert page.rows.len() == 2u64
+    assert fe_int_is(page.rows[0].cells[0], 2i64)
+    assert fe_int_is(page.rows[1].cells[0], 3i64)
+}
+
+test "Parquet optional columns decode nulls with RLE definition levels" {
+    let bytes: Vec<u8> = fe_fixture_optional()
+    let src = FileSource.from_bytes("/tmp/optional.parquet", bytes.view_of(), .Parquet)?
+    let cols = src.columns()
+    assert cols.len() == 3u64
+    assert !cols[0].nullable
+    assert cols[1].nullable && cols[2].nullable
+    assert cols[2].data_type == "INT64"
+
+    let all = src.browse_page(PageSpec.default())
+    assert all.total_rows == .Some(4u64)
+    assert fe_int_is(all.rows[0].cells[0], 10i64)
+    assert fe_text_is(all.rows[0].cells[1], "alpha")
+    assert all.rows[0].cells[2].is_null()
+    assert fe_int_is(all.rows[1].cells[0], 20i64)
+    assert all.rows[1].cells[1].is_null()
+    assert fe_int_is(all.rows[1].cells[2], 5i64)
+    assert fe_text_is(all.rows[2].cells[1], "gamma")
+    assert all.rows[2].cells[2].is_null()
+    assert all.rows[3].cells[1].is_null()
+    assert fe_int_is(all.rows[3].cells[2], 7i64)
+
+    let alpha = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("note = 'alpha'") })
+    assert alpha.total_rows == .Some(1u64) && fe_int_is(alpha.rows[0].cells[0], 10i64)
+
+    let gamma = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("gamma") })
+    assert gamma.total_rows == .Some(1u64) && fe_int_is(gamma.rows[0].cells[0], 30i64)
+
+    let amount = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("amount > 5") })
+    assert amount.total_rows == .Some(1u64) && fe_int_is(amount.rows[0].cells[0], 40i64)
+
+    let asc = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, order_by: .Some("note"), order_dir: .Asc })
+    assert fe_int_is(asc.rows[0].cells[0], 20i64)
+    assert fe_int_is(asc.rows[1].cells[0], 40i64)
+    assert fe_int_is(asc.rows[2].cells[0], 10i64)
+    assert fe_int_is(asc.rows[3].cells[0], 30i64)
+}
+
+test "Parquet dictionary-encoded pages decode both dictionary encodings" {
+    let bytes: Vec<u8> = fe_fixture_dictionary()
+    let src = FileSource.from_bytes("/tmp/dict.parquet", bytes.view_of(), .Parquet)?
+    let cols = src.columns()
+    assert cols.len() == 3u64
+    assert cols[1].name == "label" && cols[1].data_type == "BYTE_ARRAY"
+    assert cols[2].name == "kind" && cols[2].data_type == "BYTE_ARRAY"
+    let all = src.browse_page(PageSpec.default())
+    assert all.total_rows == .Some(5u64)
+    assert all.rows.len() == 5u64
+    let labels: [str; 5] = ["red", "blue", "green", "blue", "red"]
+    let kinds: [str; 5] = ["a", "bb", "bb", "a", "a"]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        assert fe_int_is(all.rows[i].cells[0], (i + 1u64).to_i64())
+        assert fe_text_is(all.rows[i].cells[1], labels[i])
+        assert fe_text_is(all.rows[i].cells[2], kinds[i])
+        i += 1u64
+    }
+    let green = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("label = 'green'") })
+    assert green.total_rows == .Some(1u64) && fe_int_is(green.rows[0].cells[0], 3i64)
+    let bb = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, order_by: .Some("label"), order_dir: .Desc })
+    assert fe_text_is(bb.rows[0].cells[1], "red")
+    assert fe_text_is(bb.rows[4].cells[1], "blue")
+}
+
+test "Parquet compressed pages decode Snappy, Zstd, and Gzip" {
+    let bytes: Vec<u8> = fe_fixture_compressed()
+    let src = FileSource.from_bytes("/tmp/compressed.parquet", bytes.view_of(), .Parquet)?
+    let cols = src.columns()
+    assert cols[0].data_type == "INT64"
+    assert cols[1].data_type == "BYTE_ARRAY"
+    assert cols[2].data_type == "DOUBLE"
+    let all = src.browse_page(PageSpec.default())
+    assert all.total_rows == .Some(3u64)
+    assert fe_int_is(all.rows[0].cells[0], 100i64)
+    assert fe_int_is(all.rows[1].cells[0], -200i64)
+    assert fe_int_is(all.rows[2].cells[0], 300i64)
+    assert fe_text_is(all.rows[0].cells[1], "snappy one")
+    assert fe_text_is(all.rows[1].cells[1], "snappy two")
+    assert fe_text_is(all.rows[2].cells[1], "snappy three")
+    assert fe_float_is(all.rows[0].cells[2], 1.5)
+    assert fe_float_is(all.rows[1].cells[2], 2.5)
+    assert fe_float_is(all.rows[2].cells[2], 3.5)
+}
+
+test "Parquet rows assemble across multiple row groups" {
+    let bytes: Vec<u8> = fe_fixture_multi_rg()
+    let src = FileSource.from_bytes("/tmp/multi.parquet", bytes.view_of(), .Parquet)?
+    assert src.table_info().row_estimate == .Some(4u64)
+    let all = src.browse_page(PageSpec.default())
+    assert all.total_rows == .Some(4u64)
+    assert all.rows.len() == 4u64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert fe_int_is(all.rows[i].cells[0], (i + 1u64).to_i64())
+        i += 1u64
+    }
+    assert fe_text_is(all.rows[0].cells[1], "Ada")
+    assert fe_text_is(all.rows[2].cells[1], "Grace")
+    assert fe_text_is(all.rows[3].cells[1], "Linus")
+    let desc = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, order_by: .Some("id"), order_dir: .Desc })
+    assert fe_int_is(desc.rows[0].cells[0], 4i64)
+    assert fe_int_is(desc.rows[3].cells[0], 1i64)
+    let gt2 = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("id > 2") })
+    assert gt2.total_rows == .Some(2u64)
+    assert fe_int_is(gt2.rows[0].cells[0], 3i64)
+    assert fe_int_is(gt2.rows[1].cells[0], 4i64)
+}
+
+test "Parquet plain Boolean, INT32, and FLOAT columns decode" {
+    let bytes: Vec<u8> = fe_fixture_scalars()
+    let src = FileSource.from_bytes("/tmp/scalars.parquet", bytes.view_of(), .Parquet)?
+    let cols = src.columns()
+    assert cols[0].data_type == "BOOLEAN"
+    assert cols[1].data_type == "INT32"
+    assert cols[2].data_type == "FLOAT"
+    let all = src.browse_page(PageSpec.default())
+    assert all.total_rows == .Some(3u64)
+    assert fe_bool_is(all.rows[0].cells[0], true)
+    assert fe_bool_is(all.rows[1].cells[0], false)
+    assert fe_bool_is(all.rows[2].cells[0], true)
+    assert fe_int_is(all.rows[0].cells[1], -5i64)
+    assert fe_int_is(all.rows[1].cells[1], 0i64)
+    assert fe_int_is(all.rows[2].cells[1], 42i64)
+    assert fe_float_is(all.rows[0].cells[2], 1.5)
+    assert fe_float_is(all.rows[1].cells[2], -2.25)
+    assert fe_float_is(all.rows[2].cells[2], 0.0)
+    let flagged = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("flag = true") })
+    assert flagged.total_rows == .Some(2u64)
+}
+
+test "Parquet V2 data pages decode required and optional columns" {
+    let bytes: Vec<u8> = fe_fixture_v2()
+    let src = FileSource.from_bytes("/tmp/v2.parquet", bytes.view_of(), .Parquet)?
+    let cols = src.columns()
+    assert cols.len() == 2u64
+    assert cols[0].name == "id" && !cols[0].nullable
+    assert cols[1].name == "note" && cols[1].nullable
+    let all = src.browse_page(PageSpec.default())
+    assert all.total_rows == .Some(2u64)
+    assert fe_int_is(all.rows[0].cells[0], 7i64)
+    assert fe_text_is(all.rows[0].cells[1], "hi")
+    assert fe_int_is(all.rows[1].cells[0], 8i64)
+    assert all.rows[1].cells[1].is_null()
+    let hi = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("note = 'hi'") })
+    assert hi.total_rows == .Some(1u64) && fe_int_is(hi.rows[0].cells[0], 7i64)
+}
+
+test "Parquet malformed files and unsupported pages return typed errors" {
+    let bad_magic: [u8; 12] = [80u8, 65u8, 82u8, 49u8, 0u8, 0u8, 0u8, 0u8, 78u8, 79u8, 80u8, 69u8]
+    assert fe_is_format(fe_parse_err("bad.parquet", bad_magic, .Parquet))
+
+    let bad_footer: [u8; 12] = [80u8, 65u8, 82u8, 49u8, 0u8, 0u8, 0u8, 0u8, 80u8, 65u8, 82u8, 49u8]
+    assert fe_is_format(fe_parse_err("bad.parquet", bad_footer, .Parquet))
+
+    let short_bytes: [u8; 4] = [80u8, 65u8, 82u8, 49u8]
+    assert fe_is_format(fe_parse_err("short.parquet", short_bytes, .Parquet))
+
+    let lzo_body: Vec<u8> = fe_plain_i64([1i64, 2i64])
+    let lzo_page: Vec<u8> = fe_page_v1(16i32, 16i32, 2i32, 0i32, 3i32, lzo_body.view_of())
+    let lzo_cols: Vec<FeCol> = []
+    lzo_cols.push(FeCol { name: "id", pt_code: 2i32, rep_code: 0i32, codec: 3i32, encodings: [0i32], pages: [move lzo_page], has_dict: false, num_values: 2i64 })
+    let lzo_rgs: Vec<FeRowGroup> = []
+    lzo_rgs.push(FeRowGroup { num_rows: 2i64, cols: move lzo_cols })
+    let lzo_bytes: Vec<u8> = fe_build_parquet(lzo_rgs)
+    assert fe_is_unsupported(fe_parse_err("lzo.parquet", lzo_bytes.view_of(), .Parquet))
+
+    let delta_body: Vec<u8> = fe_plain_i64([1i64, 2i64])
+    let delta_page: Vec<u8> = fe_page_v1(16i32, 16i32, 2i32, 5i32, 3i32, delta_body.view_of())
+    let delta_cols: Vec<FeCol> = []
+    delta_cols.push(FeCol { name: "id", pt_code: 2i32, rep_code: 0i32, codec: 0i32, encodings: [5i32], pages: [move delta_page], has_dict: false, num_values: 2i64 })
+    let delta_rgs: Vec<FeRowGroup> = []
+    delta_rgs.push(FeRowGroup { num_rows: 2i64, cols: move delta_cols })
+    let delta_bytes: Vec<u8> = fe_build_parquet(delta_rgs)
+    assert fe_is_unsupported(fe_parse_err("delta.parquet", delta_bytes.view_of(), .Parquet))
+}
+
+// --- Export tests ---
+
+test "export_csv quotes special characters and round-trips through csv.Cursor" {
+    let result = QueryResult {
+        columns: [
+            ColumnInfo { name: "id", data_type: "INTEGER" },
+            ColumnInfo { name: "name", data_type: "TEXT" },
+            ColumnInfo { name: "note", data_type: "TEXT" },
+            ColumnInfo { name: "score", data_type: "FLOAT" },
+        ],
+        rows: [
+            RowData { cells: [CellVal.Int(1i64), CellVal.Text("Ada, A."), CellVal.Text("line1\nline2"), CellVal.Float(9.5)] },
+            RowData { cells: [CellVal.Int(2i64), CellVal.Text("quote \"x\""), CellVal.Null, CellVal.Float(1.25)] },
+            RowData { cells: [CellVal.Int(3i64), CellVal.Text("plain"), CellVal.Text("tab\there"), CellVal.Float(0.0)] },
+        ],
+        total_rows: .Some(3u64),
+    }
+    let csv_text: str = export_csv(result)
+    assert csv_text.starts_with("id,name,note,score\n")
+    assert csv_text.contains("\"Ada, A.\"")
+    assert csv_text.contains("\"line1\nline2\"")
+    assert csv_text.contains("\"quote \"\"x\"\"\"")
+    assert csv_text.contains("2,\"quote \"\"x\"\"\",,1.25\n")
+    assert csv_text.contains("tab\there")
+
+    let bytes: Vec<u8> = std.bytes.of_str(csv_text)
+    let opts = csv.Options.rfc4180()
+    let cur = csv.Cursor.new(0u64, 1u64)
+    let rec = csv.OwnedRecord.new()
+    let records: Vec<Vec<str>> = []
+    loop {
+        let row_opt: Option<csv.Row> = cur.next_record(bytes.view_of(), opts, mut rec)?
+        if row_opt.is_none() { break }
+        let nf: u64 = rec.len()
+        let fields: Vec<str> = Vec.with_capacity(nf)
+        let i: u64 = 0u64
+        while i < nf {
+            let f: [u8] = rec.field(i)
+            let s: str = std.text.from_utf8_slice(f)?
+            fields.push(move s)
+            i += 1u64
+        }
+        records.push(move fields)
+    }
+    assert records.len() == 4u64
+    assert records[0].len() == 4u64 && records[0][1] == "name"
+    assert records[1].len() == 4u64
+    assert records[1][1] == "Ada, A."
+    assert records[1][2] == "line1\nline2"
+    assert records[2][2] == ""
+    assert records[3][2] == "tab\there"
+}
+
+test "export_tsv uses tabs and quotes embedded tabs" {
+    let result = QueryResult {
+        columns: [
+            ColumnInfo { name: "id", data_type: "INTEGER" },
+            ColumnInfo { name: "name", data_type: "TEXT" },
+        ],
+        rows: [
+            RowData { cells: [CellVal.Int(1i64), CellVal.Text("a\tb")] },
+            RowData { cells: [CellVal.Int(2i64), CellVal.Text("c,d")] },
+        ],
+    }
+    let tsv_text: str = export_tsv(result)
+    assert tsv_text == "id\tname\n1\t\"a\tb\"\n2\tc,d\n"
+}
+
+test "export_json writes valid pretty JSON preserving cell types" {
+    let result = QueryResult {
+        columns: [
+            ColumnInfo { name: "id", data_type: "INTEGER" },
+            ColumnInfo { name: "ok", data_type: "BOOLEAN" },
+            ColumnInfo { name: "score", data_type: "FLOAT" },
+            ColumnInfo { name: "name", data_type: "TEXT" },
+            ColumnInfo { name: "meta", data_type: "JSON" },
+            ColumnInfo { name: "raw", data_type: "BLOB" },
+            ColumnInfo { name: "missing", data_type: "TEXT" },
+        ],
+        rows: [
+            RowData { cells: [
+                CellVal.Int(42i64),
+                CellVal.Bool(true),
+                CellVal.Float(1.5),
+                CellVal.Text("hi \"there\""),
+                CellVal.Json("{\"a\":1}"),
+                CellVal.Blob([0xdeu8, 0xadu8]),
+                CellVal.Null,
+            ] },
+            RowData { cells: [
+                CellVal.Int(-1i64),
+                CellVal.Bool(false),
+                CellVal.Float(std.f64.NAN),
+                CellVal.Text("x"),
+                CellVal.Json("not json"),
+                CellVal.Blob([]),
+                CellVal.Null,
+            ] },
+        ],
+    }
+    let json: str = export_json(result)
+    assert json.len() > 0u64
+    assert json.contains("\n")
+    let doc = std.json.Doc.parse(json)?
+    assert !doc.is_empty()
+    let json_bytes: Vec<u8> = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(json_bytes.view_of())
+    let first = cur.index(0u64)?
+    assert first.field("id").as_i64()? == 42i64
+    assert first.field("ok").as_bool()?
+    assert first.field("score").as_f64()? == 1.5
+    assert first.field("name").as_str()? == "hi \"there\""
+    assert first.field("meta").field("a").as_i64()? == 1i64
+    assert first.field("raw").as_str()? == "0xdead"
+    first.field("missing").as_null()?
+    let second = cur.index(1u64)?
+    assert second.field("id").as_i64()? == -1i64
+    assert !second.field("ok").as_bool()?
+    second.field("score").as_null()?
+    assert second.field("meta").as_str()? == "not json"
+    assert second.field("raw").as_str()? == "<0 bytes>"
+}
+
+test "export_table aligns headers and right-aligns numbers" {
+    let result = QueryResult {
+        columns: [
+            ColumnInfo { name: "id", data_type: "INTEGER" },
+            ColumnInfo { name: "name", data_type: "TEXT" },
+            ColumnInfo { name: "score", data_type: "FLOAT" },
+        ],
+        rows: [
+            RowData { cells: [CellVal.Int(1i64), CellVal.Text("Ada"), CellVal.Float(9.5)] },
+            RowData { cells: [CellVal.Int(20i64), CellVal.Text("Grace Hopper"), CellVal.Float(100.25)] },
+        ],
+    }
+    let table: str = export_table(result)
+    let pad8: str = std.text.repeat(" ", 8u64)
+    let pad9: str = std.text.repeat(" ", 9u64)
+    let exp0: str = "id | name${pad8} | score \n"
+    let exp1: str = "---+--------------+-------\n"
+    let exp2: str = " 1 | Ada${pad9} |    9.5\n"
+    let exp3: str = "20 | Grace Hopper | 100.25\n"
+    let expected: str = "${exp0}${exp1}${exp2}${exp3}"
+    assert table == expected
+
+    let dml = QueryResult { columns: [], rows: [], rows_affected: 3u64 }
+    assert export_table(dml) == "Rows affected: 3\n"
+
+    let dml_status = QueryResult { columns: [], rows: [], rows_affected: 2u64, status_text: "2 rows affected" }
+    assert export_table(dml_status) == "2 rows affected"
+}
+
+test "export_result dispatches on export format" {
+    let result = QueryResult {
+        columns: [
+            ColumnInfo { name: "id", data_type: "INTEGER" },
+            ColumnInfo { name: "name", data_type: "TEXT" },
+        ],
+        rows: [
+            RowData { cells: [CellVal.Int(1i64), CellVal.Text("Ada")] },
+        ],
+    }
+    assert export_result(result, .Csv) == export_csv(result)
+    assert export_result(result, .Tsv) == export_tsv(result)
+    assert export_result(result, .Json) == export_json(result)
+    assert export_result(result, .Table) == export_table(result)
+}

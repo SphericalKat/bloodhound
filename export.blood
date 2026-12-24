@@ -1,0 +1,156 @@
+namespace bloodhound
+
+pub fn export_csv(result: QueryResult) -> str {
+    ex_export_delimited(result, csv.Options.rfc4180(), ',')
+}
+
+pub fn export_tsv(result: QueryResult) -> str {
+    ex_export_delimited(result, csv.Options.tsv(), '\t')
+}
+
+pub fn export_json(result: QueryResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let ncols: u64 = result.columns.len()
+    for row in result.rows {
+        w.begin_object()
+        let i: u64 = 0u64
+        while i < row.cells.len() {
+            let name: str = if i < ncols {
+                result.columns[i].name.clone()
+            } else {
+                "column_${i + 1u64}"
+            }
+            w.key(name)
+            let cell: CellVal = row.cells[i].clone()
+            CellVal.write_json(cell, mut w)
+            i += 1u64
+        }
+        w.end_object()
+    }
+    w.end_array()
+    let raw: str = std.json.Writer.finish(move w)
+    if raw.len() == 0u64 { return raw }
+    let pretty: Option<str> = try {
+        .Some(std.json.format_pretty(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    match pretty {
+        .Some(p) => p,
+        .None => raw,
+    }
+}
+
+pub fn export_table(result: QueryResult) -> str {
+    if result.columns.len() == 0u64 {
+        if result.status_text.len() > 0u64 { return result.status_text.clone() }
+        return "Rows affected: ${result.rows_affected}\n"
+    }
+    let ncols: u64 = result.columns.len()
+    let widths: Vec<u64> = Vec.with_capacity(ncols)
+    let i: u64 = 0u64
+    while i < ncols {
+        widths.push(result.columns[i].name.len())
+        i += 1u64
+    }
+    for row in result.rows {
+        let c: u64 = 0u64
+        while c < ncols {
+            match row.cells.get_view(c) {
+                .Some(cell) => {
+                    let w: u64 = cell.display_text().len()
+                    if w > widths[c] { widths[c] = w }
+                },
+                .None => (),
+            }
+            c += 1u64
+        }
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < ncols {
+        if i > 0u64 { out.push(" | ") }
+        ex_push_padded(mut out, result.columns[i].name, widths[i], false)
+        i += 1u64
+    }
+    out.push("\n")
+    let i: u64 = 0u64
+    while i < ncols {
+        if i > 0u64 { out.push("-+-") }
+        out.push(std.text.repeat("-", widths[i]))
+        i += 1u64
+    }
+    out.push("\n")
+    for row in result.rows {
+        let c: u64 = 0u64
+        while c < ncols {
+            if c > 0u64 { out.push(" | ") }
+            let text: str = ""
+            let right: bool = false
+            match row.cells.get_cloned(c) {
+                .Some(cell) => {
+                    text = cell.display_text()
+                    match cell {
+                        .Int(_) | .Float(_) => right = true,
+                        _ => (),
+                    }
+                },
+                .None => (),
+            }
+            ex_push_padded(mut out, text, widths[c], right)
+            c += 1u64
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn export_result(result: QueryResult, format: ExportFormat) -> str {
+    match format {
+        .Table => export_table(result),
+        .Json => export_json(result),
+        .Csv => export_csv(result),
+        .Tsv => export_tsv(result),
+    }
+}
+
+priv fn ex_export_delimited(result: QueryResult, opts: csv.Options, delim: u8) -> str {
+    if result.columns.len() == 0u64 { return "" }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < result.columns.len() {
+        if i > 0u64 { out.push_byte(delim) }
+        let nb: Vec<u8> = std.bytes.of_str(result.columns[i].name)
+        csv.write_field(mut out, nb.view_of(), opts)
+        i += 1u64
+    }
+    out.push_byte('\n')
+    for row in result.rows {
+        let c: u64 = 0u64
+        while c < result.columns.len() {
+            if c > 0u64 { out.push_byte(delim) }
+            match row.cells.get_cloned(c) {
+                .Some(cell) => {
+                    if !(cell is .Null) {
+                        let t: str = cell.display_text()
+                        let fb: Vec<u8> = std.bytes.of_str(t)
+                        csv.write_field(mut out, fb.view_of(), opts)
+                    }
+                },
+                .None => (),
+            }
+            c += 1u64
+        }
+        out.push_byte('\n')
+    }
+    out.into_str_lossy()
+}
+
+priv fn ex_push_padded(mut out: str, text: str, width: u64, right: bool) {
+    let len: u64 = text.len()
+    let pad: u64 = if width > len { width - len } else { 0u64 }
+    if right && pad > 0u64 { out.push(std.text.repeat(" ", pad)) }
+    out.push(text)
+    if !right && pad > 0u64 { out.push(std.text.repeat(" ", pad)) }
+}
