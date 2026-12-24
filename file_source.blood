@@ -61,7 +61,7 @@ pub fn FileSource.browse_page(src: FileSource, page: PageSpec) -> QueryResult {
             match fs_parse_filter(raw, cols_view) {
                 .Some(flt) => {
                     for row in src.all_rows {
-                        if fs_row_matches_filter(row, flt, cols_view) {
+                        if fs_row_matches_filter(row, flt) {
                             matched.push(row.clone())
                         }
                     }
@@ -150,11 +150,6 @@ priv enum FsFilterOp {
     Contains,
 }
 
-priv struct FsFilterPart {
-    op: FsFilterOp,
-    value: str,
-}
-
 priv struct FsRowFilter {
     col: u64,
     op: FsFilterOp,
@@ -183,10 +178,8 @@ priv fn fs_parse_filter(raw: str, cols: [ColumnInfo]) -> Option<FsRowFilter> {
             if b == ' ' || b == '\t' || b == '=' || b == '!' || b == '<' || b == '>' {
                 let rest: str = ""
                 rest.push(t[after..n])
-                match fs_parse_op_value(rest) {
-                    .Some(part) => {
-                        return .Some(FsRowFilter { col: i, op: part.op, value: part.value.clone() })
-                    },
+                match fs_parse_op_value(i, rest) {
+                    .Some(flt) => return .Some(flt),
                     .None => (),
                 }
             }
@@ -196,7 +189,7 @@ priv fn fs_parse_filter(raw: str, cols: [ColumnInfo]) -> Option<FsRowFilter> {
     .None
 }
 
-priv fn fs_parse_op_value(rest: str) -> Option<FsFilterPart> {
+priv fn fs_parse_op_value(col: u64, rest: str) -> Option<FsRowFilter> {
     let r: str = rest.trim()
     if r.len() == 0u64 { return .None }
     let op: Option<FsFilterOp> = .None
@@ -238,7 +231,7 @@ priv fn fs_parse_op_value(rest: str) -> Option<FsFilterPart> {
             let tail: str = ""
             tail.push(r[op_len..r.len()])
             let val: str = fs_strip_quotes(tail.trim())
-            .Some(FsFilterPart { op: o, value: move val })
+            .Some(FsRowFilter { col: col, op: o, value: move val })
         },
     }
 }
@@ -263,7 +256,7 @@ priv fn fs_strip_quotes(s: str) -> str {
     s.clone()
 }
 
-priv fn fs_row_matches_filter(row: RowData, flt: FsRowFilter, cols: [ColumnInfo]) -> bool {
+priv fn fs_row_matches_filter(row: RowData, flt: FsRowFilter) -> bool {
     let cell: CellVal = match row.cells.get_cloned(flt.col) {
         .Some(c) => c,
         .None => .Null,
@@ -285,20 +278,35 @@ priv fn fs_compare_filter(cell: CellVal, flt: FsRowFilter) -> bool {
         if flt.op is .Ne { return low != "null" }
         return false
     }
-    let cell_num: Option<f64> = match cell {
-        .Int(i) => .Some(i.to_f64()),
-        .Float(f) => .Some(f),
-        _ => .None,
-    }
-    let target_num: Option<f64> = fs_parse_f64_opt(flt.value)
-    match (cell_num, target_num) {
-        (.Some(a), .Some(b)) => {
-            let ord: Ordering = fs_cmp_numbers(a, b)
-            return fs_apply_ord(flt.op, ord)
-        },
-        _ => (),
-    }
     match cell {
+        .Int(i) => {
+            match parse_i64_opt(flt.value) {
+                .Some(target) => return fs_apply_ord(flt.op, i.cmp(target)),
+                .None => (),
+            }
+            if fs_is_nan_literal(flt.value) {
+                return flt.op is .Ne
+            }
+            match fs_parse_f64_opt(flt.value) {
+                .Some(target) => {
+                    let ord: Ordering = fs_cmp_numbers(i.to_f64(), target)
+                    return fs_apply_ord(flt.op, ord)
+                },
+                .None => (),
+            }
+        },
+        .Float(f) => {
+            if std.f64.is_nan(f) || fs_is_nan_literal(flt.value) {
+                return flt.op is .Ne
+            }
+            match fs_parse_f64_opt(flt.value) {
+                .Some(target) => {
+                    let ord: Ordering = fs_cmp_numbers(f, target)
+                    return fs_apply_ord(flt.op, ord)
+                },
+                .None => (),
+            }
+        },
         .Bool(b) => {
             let low: str = std.text.lower(flt.value)
             if low == "true" || low == "false" {
@@ -326,6 +334,11 @@ priv fn fs_compare_filter(cell: CellVal, flt: FsRowFilter) -> bool {
         },
         .Contains => std.text.lower(a).contains(std.text.lower(flt.value)),
     }
+}
+
+priv fn fs_is_nan_literal(s: str) -> bool {
+    let low: str = std.text.lower(s.trim())
+    low == "nan" || low == "+nan" || low == "-nan"
 }
 
 priv fn fs_cmp_numbers(a: f64, b: f64) -> Ordering {
@@ -510,10 +523,11 @@ priv fn fs_parse_delimited(path: str, table_name: str, bytes: [u8], opts: csv.Op
         let row_opt: Option<csv.Row> = try {
             cur.next_record(bytes, opts, mut rec)?
         } catch {
-            e => fail BloodhoundError.Format("Invalid CSV file: ${e}")
+            e => fail BloodhoundError.Format(fs_csv_error_message(e))
         }
         if row_opt.is_none() { break }
         let nf: u64 = rec.len()
+        if nf == 0u64 { continue }
         if row_count == 0u64 {
             let i: u64 = 0u64
             while i < nf {
@@ -610,7 +624,43 @@ priv fn fs_parse_delimited(path: str, table_name: str, bytes: [u8], opts: csv.Op
     }
 }
 
+priv fn fs_csv_error_message(e: csv.Error) -> str {
+    match e {
+        .UnclosedQuote { line, offset } => "CSV has an unclosed quote on line ${line} at byte ${offset}",
+        .BareQuote { line, offset } => "CSV has a quote in an unquoted field on line ${line} at byte ${offset}",
+        .TrailingAfterQuote { line, offset } => "CSV has text after a closing quote on line ${line} at byte ${offset}",
+        .FieldTooLarge { line, offset } => "CSV field is too large on line ${line} at byte ${offset}",
+        .TooManyFields { line, offset } => "CSV row has too many fields on line ${line} at byte ${offset}",
+    }
+}
+
 // --- Parquet parsing helpers ---
+
+priv fn fs_parquet_error_message(e: parquet.Error) -> str {
+    match e {
+        .InvalidMagic => "The file is not a valid Parquet file",
+        .Truncated => "The Parquet file is truncated",
+        .InvalidFooterLength => "The Parquet file has an invalid footer length",
+        .InvalidThrift => "The Parquet file has an invalid metadata header",
+        .DepthLimit => "The Parquet metadata is nested too deeply",
+        .Overflow => "The Parquet file has an overflowing number",
+        .UnsupportedCodec { code } => "Parquet compression codec ${code} is not supported",
+        .UnsupportedEncoding { code } => "Parquet encoding ${code} is not supported",
+        .UnsupportedType { code } => "Parquet column type ${code} is not supported",
+        .UnsupportedSchema { msg } => "Parquet schema is not supported: ${msg}",
+        .InvalidSnappy => "The Parquet Snappy block is invalid",
+        .InvalidZstd => "The Parquet Zstd block is invalid",
+        .InvalidGzip => "The Parquet Gzip block is invalid",
+        .InvalidBitWidth { width } => "The Parquet bit width ${width} is invalid",
+        .InvalidRle => "The Parquet run-length data is invalid",
+        .InvalidDictionary => "The Parquet dictionary is invalid",
+        .InvalidPage => "The Parquet page is invalid",
+        .InvalidDelta => "The Parquet delta encoding is invalid",
+        .ColumnNotFound { name } => "Parquet column '${name}' was not found",
+        .InvalidQuery { msg } => "The Parquet query is invalid: ${msg}",
+        .SizeLimit => "The Parquet file exceeds a supported size limit",
+    }
+}
 
 @derive(Copy)
 priv struct FsThriftPos {
@@ -639,7 +689,7 @@ priv fn fs_parse_parquet(path: str, table_name: str, bytes: [u8]) -> FileSource 
     let meta: parquet.FileMetaData = try {
         parquet.read_metadata_slice(bytes)?
     } catch {
-        e => fail BloodhoundError.Format("Invalid Parquet file: ${e}")
+        e => fail BloodhoundError.Format(fs_parquet_error_message(e))
     }
     let cols: Vec<ColumnInfo> = []
     for leaf in meta.leaves {
@@ -667,6 +717,9 @@ priv fn fs_parse_parquet(path: str, table_name: str, bytes: [u8]) -> FileSource 
             fail BloodhoundError.Format("Parquet row group has a negative row count")
         }
         let rg_rows: u64 = rg_rows_i.to_u64()
+        if rg_rows > parquet.MAX_RG_ROWS {
+            fail BloodhoundError.Format("Parquet row group has too many rows")
+        }
         if rg_rows == 0u64 {
             rg_i += 1u64
             continue
@@ -674,7 +727,7 @@ priv fn fs_parse_parquet(path: str, table_name: str, bytes: [u8]) -> FileSource 
         if meta.row_groups[rg_i].columns.len() < ncols {
             fail BloodhoundError.Format("Parquet row group is missing columns")
         }
-        let col_vals: Vec<Vec<CellVal>> = Vec.with_capacity(ncols)
+        let col_vals: Vec<Vec<CellVal>> = Vec.with_capacity(std.num.min<u64>(ncols, 4096u64))
         let c: u64 = 0u64
         while c < ncols {
             if meta.row_groups[rg_i].columns[c].file_path is .Some(_) {
@@ -695,12 +748,15 @@ priv fn fs_parse_parquet(path: str, table_name: str, bytes: [u8]) -> FileSource 
         }
         let r: u64 = 0u64
         while r < rg_rows {
-            let cells: Vec<CellVal> = Vec.with_capacity(ncols)
+            let cells: Vec<CellVal> = Vec.with_capacity(std.num.min<u64>(ncols, 4096u64))
             for cv in col_vals {
                 cells.push(cv[r].clone())
             }
             all_rows.push(RowData { cells: move cells })
             r += 1u64
+        }
+        if rg_rows > 0xffffffffffffffffu64 - row_total {
+            fail BloodhoundError.Format("Parquet row count is too large")
         }
         row_total += rg_rows
         rg_i += 1u64
@@ -742,7 +798,7 @@ priv fn fs_chunk_span(file_len: u64, cm: parquet.ColumnMetaData) -> (u64, u64) f
 }
 
 priv fn fs_decode_column_chunk(chunk: [u8], codec: parquet.CompressionCodec, leaf: parquet.LeafColumn, num_values: u64) -> Vec<CellVal> fails { BloodhoundError } {
-    let out: Vec<CellVal> = Vec.with_capacity(num_values)
+    let out: Vec<CellVal> = Vec.with_capacity(std.num.min<u64>(num_values, 4096u64))
     let dict: Vec<CellVal> = []
     let has_dict: bool = false
     let pos: u64 = 0u64
@@ -750,6 +806,9 @@ priv fn fs_decode_column_chunk(chunk: [u8], codec: parquet.CompressionCodec, lea
         let (hdr, after_hdr) = fs_parse_page_header(chunk, pos)?
         if hdr.compressed_size < 0i32 || hdr.uncompressed_size < 0i32 {
             fail BloodhoundError.Format("Parquet page has an invalid size")
+        }
+        if hdr.compressed_size.to_u64() > parquet.MAX_PAGE_BYTES || hdr.uncompressed_size.to_u64() > parquet.MAX_PAGE_BYTES {
+            fail BloodhoundError.Format("Parquet page is too large")
         }
         let body_start: u64 = after_hdr
         let clen: u64 = hdr.compressed_size.to_u64()
@@ -769,6 +828,9 @@ priv fn fs_decode_column_chunk(chunk: [u8], codec: parquet.CompressionCodec, lea
             if hdr.dict_num_values < 0i32 {
                 fail BloodhoundError.Format("Parquet dictionary page has a negative value count")
             }
+            if hdr.dict_num_values.to_u64() > parquet.MAX_PAGE_VALUES {
+                fail BloodhoundError.Format("Parquet dictionary page has too many values")
+            }
             let payload: Vec<u8> = fs_decompress_page(codec, body, hdr.uncompressed_size)?
             let dvals: Vec<CellVal> = fs_decode_plain_values(payload.view_of(), leaf, hdr.dict_num_values.to_u64())?
             dict = move dvals
@@ -778,6 +840,9 @@ priv fn fs_decode_column_chunk(chunk: [u8], codec: parquet.CompressionCodec, lea
                 fail BloodhoundError.Format("Parquet data page has a negative value count")
             }
             let nvals: u64 = hdr.num_values.to_u64()
+            if nvals > parquet.MAX_PAGE_VALUES {
+                fail BloodhoundError.Format("Parquet data page has too many values")
+            }
             if nvals > num_values - out.len() {
                 fail BloodhoundError.Format("Parquet data page has too many values")
             }
@@ -838,6 +903,9 @@ priv fn fs_decode_column_chunk(chunk: [u8], codec: parquet.CompressionCodec, lea
                 fail BloodhoundError.Format("Parquet data page has an invalid definition level length")
             }
             let nvals: u64 = hdr.num_values.to_u64()
+            if nvals > parquet.MAX_PAGE_VALUES {
+                fail BloodhoundError.Format("Parquet data page has too many values")
+            }
             if nvals > num_values - out.len() {
                 fail BloodhoundError.Format("Parquet data page has too many values")
             }
@@ -877,7 +945,7 @@ priv fn fs_decode_column_chunk(chunk: [u8], codec: parquet.CompressionCodec, lea
                 if val_comp.len() != val_uncomp {
                     fail BloodhoundError.Format("Parquet page size does not match its header")
                 }
-                let copy: Vec<u8> = Vec.with_capacity(val_uncomp)
+                let copy: Vec<u8> = Vec.with_capacity(std.num.min<u64>(val_uncomp, 4096u64))
                 copy.push_bytes(val_comp)
                 val_buf = move copy
             }
@@ -914,17 +982,21 @@ priv fn fs_decompress_page(codec: parquet.CompressionCodec, body: [u8], uncompre
         fail BloodhoundError.Format("Parquet page has an invalid size")
     }
     let expected: u64 = uncompressed_size.to_u64()
+    if expected > parquet.MAX_PAGE_BYTES {
+        fail BloodhoundError.Format("Parquet page is too large")
+    }
+    let initial: u64 = std.num.min<u64>(expected, 4096u64)
     match codec {
         .Uncompressed => {
             if body.len() != expected {
                 fail BloodhoundError.Format("Parquet page size does not match its header")
             }
-            let out: Vec<u8> = Vec.with_capacity(expected)
+            let out: Vec<u8> = Vec.with_capacity(initial)
             out.push_bytes(body)
             out
         },
         .Snappy => {
-            let out: Vec<u8> = Vec.with_capacity(expected)
+            let out: Vec<u8> = Vec.with_capacity(initial)
             let got: u64 = fs_snappy_decompress(body, expected, mut out)?
             if got != expected {
                 fail BloodhoundError.Format("Parquet Snappy page size does not match its header")
@@ -932,7 +1004,7 @@ priv fn fs_decompress_page(codec: parquet.CompressionCodec, body: [u8], uncompre
             out
         },
         .Zstd => {
-            let out: Vec<u8> = Vec.with_capacity(expected)
+            let out: Vec<u8> = Vec.with_capacity(initial)
             let got: u64 = std.compress.zstd.decompress_into(body, expected, mut out) catch {
                 _ => fail BloodhoundError.Format("Could not decompress Parquet Zstd page")
             }
@@ -942,7 +1014,7 @@ priv fn fs_decompress_page(codec: parquet.CompressionCodec, body: [u8], uncompre
             out
         },
         .Gzip => {
-            let out: Vec<u8> = Vec.with_capacity(expected)
+            let out: Vec<u8> = Vec.with_capacity(initial)
             let got: u64 = std.compress.gzip.decompress_into(body, expected, mut out) catch {
                 _ => fail BloodhoundError.Format("Could not decompress Parquet Gzip page")
             }
@@ -967,7 +1039,7 @@ priv fn fs_snappy_decompress(src: [u8], expected: u64, mut out: Vec<u8>) -> u64 
         fail BloodhoundError.Format("Parquet Snappy page size does not match its header")
     }
     out.clear()
-    out.reserve(target_len)
+    out.reserve(std.num.min<u64>(target_len, 4096u64))
     let p: u64 = start_pos
     let op: u64 = 0u64
     while p < slen {
@@ -1053,7 +1125,7 @@ priv fn fs_decode_values(data: [u8], leaf: parquet.LeafColumn, count: u64, encod
 }
 
 priv fn fs_decode_plain_values(data: [u8], leaf: parquet.LeafColumn, count: u64) -> Vec<CellVal> fails { BloodhoundError } {
-    let out: Vec<CellVal> = Vec.with_capacity(count)
+    let out: Vec<CellVal> = Vec.with_capacity(std.num.min<u64>(count, 4096u64))
     if count == 0u64 { return out }
     let pt: parquet.PhysicalType = leaf.phys_type
     if pt is .Boolean {
@@ -1170,7 +1242,7 @@ priv fn fs_push_bytes_cell(mut out: Vec<CellVal>, raw: [u8]) {
 }
 
 priv fn fs_decode_dict_values(data: [u8], count: u64, dict: [CellVal], has_dict: bool) -> Vec<CellVal> fails { BloodhoundError } {
-    let out: Vec<CellVal> = Vec.with_capacity(count)
+    let out: Vec<CellVal> = Vec.with_capacity(std.num.min<u64>(count, 4096u64))
     if count == 0u64 { return out }
     if !has_dict || dict.len() == 0u64 {
         fail BloodhoundError.Format("Parquet data page uses a dictionary but no dictionary page was found")
@@ -1193,7 +1265,7 @@ priv fn fs_decode_dict_values(data: [u8], count: u64, dict: [CellVal], has_dict:
 }
 
 priv fn fs_decode_rle_hybrid(data: [u8], bit_width: u64, count: u64) -> Vec<u64> fails { BloodhoundError } {
-    let out: Vec<u64> = Vec.with_capacity(count)
+    let out: Vec<u64> = Vec.with_capacity(std.num.min<u64>(count, 4096u64))
     if count == 0u64 { return out }
     if bit_width == 0u64 {
         let i: u64 = 0u64
@@ -1242,6 +1314,13 @@ priv fn fs_decode_rle_hybrid(data: [u8], bit_width: u64, count: u64) -> Vec<u64>
             let groups: u64 = header >> 1u64
             if groups == 0u64 {
                 fail BloodhoundError.Format("Parquet bit-packed run is empty")
+            }
+            let avail: u64 = dlen - pos
+            if bit_width > 0u64 && groups > avail / bit_width {
+                fail BloodhoundError.Format("Parquet bit-packed run is truncated")
+            }
+            if groups > 0x1fffffffffffffffu64 {
+                fail BloodhoundError.Format("Parquet bit-packed run is malformed")
             }
             let nvals: u64 = groups * 8u64
             let nbytes: u64 = groups * bit_width
@@ -1383,12 +1462,19 @@ priv fn fs_thrift_field(data: [u8], mut cur: FsThriftPos, mut last_id: i32) -> (
     if b == 0u8 { return (0i32, 0u8) }
     let wire: u8 = b & 0x0fu8
     let delta: u8 = (b >> 4u8) & 0x0fu8
-    let fid: i32 = if delta != 0u8 {
-        last_id + delta.to_u64().to_i32()
+    let fid_i64: i64 = if delta != 0u8 {
+        last_id.to_i64() + delta.to_i64()
     } else {
         let raw: u64 = fs_thrift_uvarint(data, mut cur)?
-        bind.unzigzag(raw).to_i32()
+        if raw > 0xffffu64 {
+            fail BloodhoundError.Format("Parquet page header has an invalid field id")
+        }
+        bind.unzigzag(raw)
     }
+    if fid_i64 < -32768i64 || fid_i64 > 32767i64 {
+        fail BloodhoundError.Format("Parquet page header has an invalid field id")
+    }
+    let fid: i32 = fid_i64.to_i32()
     last_id = fid
     (fid, wire)
 }
@@ -1418,11 +1504,14 @@ priv fn fs_thrift_uvarint(data: [u8], mut cur: FsThriftPos) -> u64 fails { Blood
 
 priv fn fs_thrift_i32(data: [u8], mut cur: FsThriftPos) -> i32 fails { BloodhoundError } {
     let raw: u64 = fs_thrift_uvarint(data, mut cur)?
+    if raw > 0xffffffffu64 {
+        fail BloodhoundError.Format("Parquet page header has an invalid integer")
+    }
     bind.unzigzag(raw).to_i32()
 }
 
 priv fn fs_thrift_skip_bytes(mut cur: FsThriftPos, n: u64) fails { BloodhoundError } {
-    if n > cur.end - cur.at {
+    if cur.at > cur.end || n > cur.end - cur.at {
         fail BloodhoundError.Format("Parquet page header is truncated")
     }
     cur.at += n
@@ -1455,6 +1544,12 @@ priv fn fs_thrift_skip_elem(data: [u8], mut cur: FsThriftPos, wire: u8, depth: u
         } else {
             fs_thrift_uvarint(data, mut cur)?
         }
+        if count > parquet.MAX_LIST_LEN {
+            fail BloodhoundError.Format("Parquet page header has too many list elements")
+        }
+        if count > cur.end - cur.at {
+            fail BloodhoundError.Format("Parquet page header is truncated")
+        }
         let i: u64 = 0u64
         while i < count {
             fs_thrift_skip_elem(data, mut cur, et, depth + 1u64)?
@@ -1462,10 +1557,16 @@ priv fn fs_thrift_skip_elem(data: [u8], mut cur: FsThriftPos, wire: u8, depth: u
         }
     } else if wire == 11u8 {
         let count: u64 = fs_thrift_uvarint(data, mut cur)?
+        if count > parquet.MAX_LIST_LEN {
+            fail BloodhoundError.Format("Parquet page header has too many map entries")
+        }
         if count > 0u64 {
             let kv: u8 = fs_thrift_byte(data, mut cur)?
             let kt: u8 = (kv >> 4u8) & 0x0fu8
             let vt: u8 = kv & 0x0fu8
+            if count > (cur.end - cur.at) / 2u64 {
+                fail BloodhoundError.Format("Parquet page header is truncated")
+            }
             let i: u64 = 0u64
             while i < count {
                 fs_thrift_skip_elem(data, mut cur, kt, depth + 1u64)?

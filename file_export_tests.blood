@@ -53,6 +53,12 @@ priv fn fe_push_uvarint(mut b: std.bytes.Bytes, v_in: u64) {
     }
 }
 
+priv fn fe_uvarint(v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    fe_push_uvarint(mut b, v)
+    b.into_vec()
+}
+
 @overflow(wrap)
 priv fn fe_zigzag_i64(n: i64) -> u64 {
     ((n << 1i64) ^ (n >> 63i64)).to_u64()
@@ -1025,7 +1031,157 @@ test "Parquet malformed files and unsupported pages return typed errors" {
     assert fe_is_unsupported(fe_parse_err("delta.parquet", delta_bytes.view_of(), .Parquet))
 }
 
+test "Parquet malformed RLE varints and oversized page headers return format errors" {
+    let huge_rle: Vec<u8> = fe_uvarint(0xffffffffffffffffu64)
+
+    let def_body = std.bytes.Bytes.new()
+    def_body.push_u32_le(huge_rle.len().to_u32())
+    def_body.push_bytes(huge_rle.view_of())
+    let def_bytes: Vec<u8> = def_body.into_vec()
+    let def_page: Vec<u8> = fe_page_v1(def_bytes.len().to_i32(), def_bytes.len().to_i32(), 1i32, 0i32, 3i32, def_bytes.view_of())
+    let def_cols: Vec<FeCol> = []
+    def_cols.push(FeCol { name: "v", pt_code: 2i32, rep_code: 1i32, codec: 0i32, encodings: [0i32], pages: [move def_page], has_dict: false, num_values: 1i64 })
+    let def_rgs: Vec<FeRowGroup> = []
+    def_rgs.push(FeRowGroup { num_rows: 1i64, cols: move def_cols })
+    let def_file: Vec<u8> = fe_build_parquet(def_rgs)
+    assert fe_is_format(fe_parse_err("rle_def.parquet", def_file.view_of(), .Parquet))
+
+    let dict_vals: Vec<u8> = fe_plain_i64([1i64])
+    let dict_page: Vec<u8> = fe_dict_page(dict_vals.len().to_i32(), dict_vals.len().to_i32(), 1i32, dict_vals.view_of())
+    let idx_body = std.bytes.Bytes.new()
+    idx_body.push_byte(32u8)
+    idx_body.push_bytes(huge_rle.view_of())
+    let idx_bytes: Vec<u8> = idx_body.into_vec()
+    let idx_page: Vec<u8> = fe_page_v1(idx_bytes.len().to_i32(), idx_bytes.len().to_i32(), 1i32, 8i32, 3i32, idx_bytes.view_of())
+    let dict_pages: Vec<Vec<u8>> = []
+    dict_pages.push(move dict_page)
+    dict_pages.push(move idx_page)
+    let dict_cols: Vec<FeCol> = []
+    dict_cols.push(FeCol { name: "v", pt_code: 2i32, rep_code: 0i32, codec: 0i32, encodings: [0i32, 8i32], pages: move dict_pages, has_dict: true, num_values: 1i64 })
+    let dict_rgs: Vec<FeRowGroup> = []
+    dict_rgs.push(FeRowGroup { num_rows: 1i64, cols: move dict_cols })
+    let dict_file: Vec<u8> = fe_build_parquet(dict_rgs)
+    assert fe_is_format(fe_parse_err("rle_dict.parquet", dict_file.view_of(), .Parquet))
+
+    let plain: Vec<u8> = fe_plain_i64([1i64])
+    let snappy_body: Vec<u8> = fe_snappy_literal(plain.view_of())
+    let big_page: Vec<u8> = fe_page_v1(2_000_000_000i32, snappy_body.len().to_i32(), 1i32, 0i32, 3i32, snappy_body.view_of())
+    let big_cols: Vec<FeCol> = []
+    big_cols.push(FeCol { name: "v", pt_code: 2i32, rep_code: 0i32, codec: 1i32, encodings: [0i32], pages: [move big_page], has_dict: false, num_values: 1i64 })
+    let big_rgs: Vec<FeRowGroup> = []
+    big_rgs.push(FeRowGroup { num_rows: 1i64, cols: move big_cols })
+    let big_file: Vec<u8> = fe_build_parquet(big_rgs)
+    assert fe_is_format(fe_parse_err("big_page.parquet", big_file.view_of(), .Parquet))
+
+    let many_page: Vec<u8> = fe_page_v1(8i32, 8i32, 20_000_000i32, 0i32, 3i32, plain.view_of())
+    let many_cols: Vec<FeCol> = []
+    many_cols.push(FeCol { name: "v", pt_code: 2i32, rep_code: 0i32, codec: 0i32, encodings: [0i32], pages: [move many_page], has_dict: false, num_values: 20_000_000i64 })
+    let many_rgs: Vec<FeRowGroup> = []
+    many_rgs.push(FeRowGroup { num_rows: 20_000_000i64, cols: move many_cols })
+    let many_file: Vec<u8> = fe_build_parquet(many_rgs)
+    assert fe_is_format(fe_parse_err("many_page.parquet", many_file.view_of(), .Parquet))
+}
+
+test "File filters preserve large i64 precision and handle NaN ordering" {
+    let text: str = "id\n9007199254740993\n9007199254740992\n"
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let src = FileSource.from_bytes("/tmp/big.csv", bytes.view_of(), .Csv)?
+    let eq = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("id = 9007199254740993") })
+    assert eq.total_rows == .Some(1u64)
+    assert fe_int_is(eq.rows[0].cells[0], 9007199254740993i64)
+    let gt = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("id > 9007199254740992") })
+    assert gt.total_rows == .Some(1u64)
+    assert fe_int_is(gt.rows[0].cells[0], 9007199254740993i64)
+    let ne = src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("id != 9007199254740993") })
+    assert ne.total_rows == .Some(1u64)
+    assert fe_int_is(ne.rows[0].cells[0], 9007199254740992i64)
+
+    let nan_src = FileSource {
+        path: "/tmp/nan.mem",
+        format: .Csv,
+        info: TableInfo { name: "nan", kind: .File, row_estimate: .Some(2u64) },
+        cols: [ColumnInfo { name: "score", data_type: "FLOAT" }],
+        all_rows: [
+            RowData { cells: [CellVal.Float(1.0)] },
+            RowData { cells: [CellVal.Float(std.f64.NAN)] },
+        ],
+    }
+    let eq_one = nan_src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("score = 1") })
+    assert eq_one.total_rows == .Some(1u64)
+    assert fe_float_is(eq_one.rows[0].cells[0], 1.0)
+    let ne_one = nan_src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("score != 1") })
+    assert ne_one.total_rows == .Some(1u64)
+    let ne_cell: CellVal = ne_one.rows[0].cells[0].clone()
+    let ne_is_nan: bool = match ne_cell {
+        .Float(f) => std.f64.is_nan(f),
+        _ => false,
+    }
+    assert ne_is_nan
+    let ne_alt = nan_src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("score <> 1") })
+    assert ne_alt.total_rows == .Some(1u64)
+    let eq_nan = nan_src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("score = NaN") })
+    assert eq_nan.total_rows == .Some(0u64)
+    let ne_nan = nan_src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("score != NaN") })
+    assert ne_nan.total_rows == .Some(2u64)
+    let gt_nan = nan_src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("score > 1") })
+    assert gt_nan.total_rows == .Some(0u64)
+    let ge_nan = nan_src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("score >= 1") })
+    assert ge_nan.total_rows == .Some(1u64)
+    let lt_nan = nan_src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("score < 2") })
+    assert lt_nan.total_rows == .Some(1u64)
+    let le_nan = nan_src.browse_page(PageSpec { limit: 10u64, offset: 0u64, filter_expr: .Some("score <= 1") })
+    assert le_nan.total_rows == .Some(1u64)
+}
+
 // --- Export tests ---
+
+test "Single-column CSV and TSV preserve null and empty cells through round-trip" {
+    let result = QueryResult {
+        columns: [ColumnInfo { name: "note", data_type: "TEXT" }],
+        rows: [
+            RowData { cells: [CellVal.Null] },
+            RowData { cells: [CellVal.Text("")] },
+            RowData { cells: [CellVal.Text("hi")] },
+        ],
+    }
+    let csv_text: str = export_csv(result)
+    assert csv_text == "note\n\"\"\n\"\"\nhi\n"
+    let csv_bytes: Vec<u8> = std.bytes.of_str(csv_text)
+    let csv_src = FileSource.from_bytes("/tmp/one.csv", csv_bytes.view_of(), .Csv)?
+    let csv_page = csv_src.browse_page(PageSpec.default())
+    assert csv_page.total_rows == .Some(3u64)
+    assert csv_page.rows.len() == 3u64
+    assert csv_page.rows[0].cells[0].is_null()
+    assert csv_page.rows[1].cells[0].is_null()
+    assert fe_text_is(csv_page.rows[2].cells[0], "hi")
+
+    let tsv_text: str = export_tsv(result)
+    assert tsv_text == "note\n\"\"\n\"\"\nhi\n"
+    let tsv_bytes: Vec<u8> = std.bytes.of_str(tsv_text)
+    let tsv_src = FileSource.from_bytes("/tmp/one.tsv", tsv_bytes.view_of(), .Tsv)?
+    let tsv_page = tsv_src.browse_page(PageSpec.default())
+    assert tsv_page.total_rows == .Some(3u64)
+    assert tsv_page.rows.len() == 3u64
+    assert tsv_page.rows[0].cells[0].is_null()
+    assert fe_text_is(tsv_page.rows[2].cells[0], "hi")
+
+    let blank_bytes: Vec<u8> = std.bytes.of_str("note\nhi\n\n\n")
+    let blank_src = FileSource.from_bytes("/tmp/blank.csv", blank_bytes.view_of(), .Csv)?
+    assert blank_src.browse_page(PageSpec.default()).total_rows == .Some(1u64)
+}
+
+test "export_table measures UTF-8 characters and replaces embedded newlines" {
+    let result = QueryResult {
+        columns: [ColumnInfo { name: "city", data_type: "TEXT" }],
+        rows: [
+            RowData { cells: [CellVal.Text("café")] },
+            RowData { cells: [CellVal.Text("a")] },
+            RowData { cells: [CellVal.Text("x\ny")] },
+        ],
+    }
+    let table: str = export_table(result)
+    assert table == "city\n----\ncafé\na   \nx y \n"
+}
 
 test "export_csv quotes special characters and round-trips through csv.Cursor" {
     let result = QueryResult {

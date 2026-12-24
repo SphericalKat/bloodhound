@@ -51,7 +51,8 @@ pub fn export_table(result: QueryResult) -> str {
     let widths: Vec<u64> = Vec.with_capacity(ncols)
     let i: u64 = 0u64
     while i < ncols {
-        widths.push(result.columns[i].name.len())
+        let header: str = ex_table_preview(result.columns[i].name)
+        widths.push(ex_char_width(header))
         i += 1u64
     }
     for row in result.rows {
@@ -59,7 +60,7 @@ pub fn export_table(result: QueryResult) -> str {
         while c < ncols {
             match row.cells.get_view(c) {
                 .Some(cell) => {
-                    let w: u64 = cell.display_text().len()
+                    let w: u64 = ex_char_width(ex_table_preview(cell.display_text()))
                     if w > widths[c] { widths[c] = w }
                 },
                 .None => (),
@@ -71,7 +72,7 @@ pub fn export_table(result: QueryResult) -> str {
     let i: u64 = 0u64
     while i < ncols {
         if i > 0u64 { out.push(" | ") }
-        ex_push_padded(mut out, result.columns[i].name, widths[i], false)
+        ex_push_padded(mut out, ex_table_preview(result.columns[i].name), widths[i], false)
         i += 1u64
     }
     out.push("\n")
@@ -90,7 +91,7 @@ pub fn export_table(result: QueryResult) -> str {
             let right: bool = false
             match row.cells.get_cloned(c) {
                 .Some(cell) => {
-                    text = cell.display_text()
+                    text = ex_table_preview(cell.display_text())
                     match cell {
                         .Int(_) | .Float(_) => right = true,
                         _ => (),
@@ -116,10 +117,11 @@ pub fn export_result(result: QueryResult, format: ExportFormat) -> str {
 }
 
 priv fn ex_export_delimited(result: QueryResult, opts: csv.Options, delim: u8) -> str {
-    if result.columns.len() == 0u64 { return "" }
+    let ncols: u64 = result.columns.len()
+    if ncols == 0u64 { return "" }
     let out = std.bytes.Bytes.new()
     let i: u64 = 0u64
-    while i < result.columns.len() {
+    while i < ncols {
         if i > 0u64 { out.push_byte(delim) }
         let nb: Vec<u8> = std.bytes.of_str(result.columns[i].name)
         csv.write_field(mut out, nb.view_of(), opts)
@@ -128,17 +130,25 @@ priv fn ex_export_delimited(result: QueryResult, opts: csv.Options, delim: u8) -
     out.push_byte('\n')
     for row in result.rows {
         let c: u64 = 0u64
-        while c < result.columns.len() {
+        while c < ncols {
             if c > 0u64 { out.push_byte(delim) }
+            let text: str = ""
+            let has_text: bool = false
             match row.cells.get_cloned(c) {
                 .Some(cell) => {
                     if !(cell is .Null) {
-                        let t: str = cell.display_text()
-                        let fb: Vec<u8> = std.bytes.of_str(t)
-                        csv.write_field(mut out, fb.view_of(), opts)
+                        text = cell.display_text()
+                        has_text = text.len() > 0u64
                     }
                 },
                 .None => (),
+            }
+            if has_text {
+                let fb: Vec<u8> = std.bytes.of_str(text)
+                csv.write_field(mut out, fb.view_of(), opts)
+            } else if ncols == 1u64 {
+                out.push_byte(opts.quote)
+                out.push_byte(opts.quote)
             }
             c += 1u64
         }
@@ -147,8 +157,21 @@ priv fn ex_export_delimited(result: QueryResult, opts: csv.Options, delim: u8) -
     out.into_str_lossy()
 }
 
+priv fn ex_table_preview(s: str) -> str {
+    let a: str = s.replace("\n", " ")
+    a.replace("\r", " ")
+}
+
+priv fn ex_char_width(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
 priv fn ex_push_padded(mut out: str, text: str, width: u64, right: bool) {
-    let len: u64 = text.len()
+    let len: u64 = ex_char_width(text)
     let pad: u64 = if width > len { width - len } else { 0u64 }
     if right && pad > 0u64 { out.push(std.text.repeat(" ", pad)) }
     out.push(text)
