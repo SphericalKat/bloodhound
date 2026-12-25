@@ -152,7 +152,8 @@ test "theme palettes expose distinct dark and light tokens with full pill and sy
     assert dark.border_strong != light.border_strong
     assert dark.text != light.text
     assert dark.text_muted != light.text_muted
-    assert dark.text_subtle != light.text_subtle
+    // OpenCode grey-600 is the same faint text colour in both modes.
+    assert dark.text_subtle == light.text_subtle
     assert dark.accent != light.accent
     assert dark.accent_soft != light.accent_soft
     assert dark.danger != light.danger
@@ -197,7 +198,8 @@ test "theme palettes expose distinct dark and light tokens with full pill and sy
     for tone in move tones {
         let dc = dark.syntax_color(tone)
         let lc = light.syntax_color(tone)
-        assert dc != lc
+        // Spaces use the shared faint grey in both OpenCode modes.
+        if !(tone is .Space) { assert dc != lc }
         assert dc != ui.Color.clear()
         assert lc != ui.Color.clear()
     }

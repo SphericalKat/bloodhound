@@ -24,11 +24,11 @@ CENTER = SIZE / 2.0
 BODY_RADIUS = 412.0  # 824pt squircle centered on a 1024pt canvas
 SQUIRCLE_EXP = 5.0
 
-INK = (12, 18, 19)          # #0c1213
-INK_BOTTOM = (22, 22, 22)   # #161616
-TEAL_DARK = (23, 112, 122)  # #17707a
-TEAL_LIGHT = (72, 142, 150) # #488e96
-WHITE = (250, 250, 250)     # #fafafa
+INK = (22, 22, 22)            # #161616 (grey-1100)
+INK_BOTTOM = (36, 36, 36)     # #242424 (grey-1000)
+BLUE_DARK = (50, 80, 223)     # #3250df (blue-800)
+BLUE_LIGHT = (59, 92, 246)    # #3b5cf6 (blue-600)
+WHITE = (242, 242, 242)       # #f2f2f2 (grey-200)
 
 
 def clamp01(value):
@@ -97,22 +97,22 @@ BAR_DOT_OFFSET = 50.0
 BARS = [
     {
         "cy": CENTER - BAR_HH * 2.0 - BAR_GAP,
-        "top": (252, 252, 252),
-        "bottom": (222, 231, 232),
-        "dot": (12, 18, 19),
+        "top": WHITE,
+        "bottom": (219, 219, 219),
+        "dot": INK,
         "dot_alpha": 1.0,
     },
     {
         "cy": CENTER,
-        "top": (88, 162, 170),
-        "bottom": (62, 129, 137),
+        "top": BLUE_LIGHT,
+        "bottom": BLUE_DARK,
         "dot": WHITE,
         "dot_alpha": 1.0,
     },
     {
         "cy": CENTER + BAR_HH * 2.0 + BAR_GAP,
-        "top": (32, 131, 141),
-        "bottom": (17, 96, 106),
+        "top": (58, 58, 58),
+        "bottom": (46, 46, 46),
         "dot": WHITE,
         "dot_alpha": 0.94,
     },
@@ -126,7 +126,7 @@ SHADOW_SIGMA = 17.0
 def render_master():
     """Render the 1024x1024 master as straight RGBA bytes."""
     pixels = bytearray(SIZE * SIZE * 4)
-    # Soft teal glow behind the mark keeps the lower dark bar readable.
+    # Soft OpenCode blue glow behind the mark keeps the lower dark bar readable.
     glow_cx = CENTER
     glow_cy = 470.0
     glow_radius = 430.0
@@ -149,14 +149,14 @@ def render_master():
             if coverage <= 0.0:
                 continue
 
-            # Background gradient plus a faint teal aura at the top center.
+            # Background gradient plus a faint blue aura at the top center.
             r, g, b = base
             gd = math.hypot(px - glow_cx, py - glow_cy) / glow_radius
             if gd < 1.0:
                 falloff = (1.0 - gd) ** 2
-                r += 15.0 * falloff
-                g += 52.0 * falloff
-                b += 56.0 * falloff
+                r += 6.0 * falloff
+                g += 12.0 * falloff
+                b += 38.0 * falloff
 
             # Soft shadows under each bar.
             for bar in BARS:

@@ -1179,6 +1179,7 @@ priv fn draw_toolbar(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
                     bg: .Some(palette.header_bg),
                     color: .Some(palette.text_muted),
                     radius: 4.0,
+                    squircle: true,
                     pad: ui.Insets.xy(6.0, 0.0),
                     font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
                     text_trim: .Cap
@@ -1233,6 +1234,7 @@ priv fn draw_sidebar(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
             hover_bg: .Some(palette.row_hover_bg),
             color: .Some(palette.text),
             radius: 6.0,
+            squircle: true,
             pad: ui.Insets.xy(8.0, 0.0),
             font: ui.Font.sized(13.0, ui.FACE_REGULAR),
             text_trim: .Cap
@@ -1256,13 +1258,15 @@ priv fn draw_sidebar(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) {
             let row_st = v.style(ui.Style {
                 hover_bg: .Some(palette.row_hover_bg),
                 pad: ui.Insets.xy(8.0, 0.0),
-                radius: 6.0
+                radius: 6.0,
+                squircle: true
             })
             let sel_st = v.style(ui.Style {
                 bg: .Some(palette.accent_soft),
                 hover_bg: .Some(palette.row_hover_bg),
                 pad: ui.Insets.xy(8.0, 0.0),
-                radius: 6.0
+                radius: 6.0,
+                squircle: true
             })
             let badge_st = v.style(label_style(palette.text_subtle, 12.0, ui.FACE_REGULAR))
             let tbl_text_st = v.style(label_style(palette.text, 13.0, ui.FACE_REGULAR))
@@ -1355,8 +1359,12 @@ priv fn draw_main_content(mut v: ui.View<AppMsg>, s: AppState, palette: Palette)
         style: v.style(ui.Style {
             bg: .Some(palette.panel_bg),
             radius: 10.0,
+            squircle: true,
             border_w: 0.5,
             border: .Some(palette.edge),
+            shadow_dy: 2.0,
+            shadow_blur: 4.0,
+            shadow_alpha: palette.panel_shadow,
             clip_children: true
         })
     }, |mut v| {
@@ -1392,8 +1400,11 @@ priv fn draw_editor_pane(mut v: ui.View<AppMsg>, s: AppState, palette: Palette) 
             bg: .Some(palette.editor_bg),
             color: .Some(editor_color),
             caret_ink: .Some(palette.accent_text),
+            border_w: 0.5,
+            border: .Some(palette.border),
             pad: ui.Insets.all(10.0),
             radius: 6.0,
+            squircle: true,
             font: mono_font(13.0)
         }), s.sql_doc, s.sql_pane)
         v.on_input(|move e| editor_input(move e))
