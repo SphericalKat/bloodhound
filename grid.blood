@@ -112,7 +112,7 @@ pub fn draw_grid<Msg: std.Clone>(
     })
 }
 
-priv const GUTTER_WIDTH_PT: f32 = 48.0
+priv const GUTTER_WIDTH_PT: f32 = 44.0
 
 priv fn build_vlist(row_count: u64, viewport_h: f32) -> ui.VList {
     let row_units: i64 = ui.engine.units(ROW_HEIGHT_PT)
@@ -170,7 +170,7 @@ priv fn draw_empty_status<Msg: std.Clone>(mut v: ui.View<Msg>, result: QueryResu
         h: .Fill,
         align: .Start,
         justify: .Start,
-        pad: ui.Insets.all(16.0),
+        pad: ui.Insets { left: 8.0, top: 16.0, right: 8.0, bottom: 0.0 },
         gap: 4.0
     }, |mut v| {
         v.text_box("empty_title", "No rows to show", .Hug, .Hug, v.style(label_style(palette.text, 13.0, ui.FACE_MEDIUM)))
@@ -198,7 +198,7 @@ priv fn draw_grid_body<Msg: std.Clone>(
             v.rect("inspector_edge", ui.Box {
                 w: .Fixed { pt: 1.0 },
                 h: .Fill,
-                style: v.style(ui.Style { bg: .Some(palette.border) })
+                style: v.style(ui.Style { bg: .Some(palette.border_base) })
             })
             draw_inspector(mut v, result, grid, palette, map_event)
         }
@@ -218,7 +218,7 @@ priv fn draw_table<Msg: std.Clone>(
         v.rect("header_rule", ui.Box {
             w: .Fill,
             h: .Fixed { pt: 1.0 },
-            style: v.style(ui.Style { bg: .Some(palette.border) })
+            style: v.style(ui.Style { bg: .Some(palette.header_rule) })
         })
         let at: ui.ListAt = grid.vlist.shown()
         v.list("rows", ui.Box {
@@ -226,7 +226,7 @@ priv fn draw_table<Msg: std.Clone>(
             h: .Fill,
             style: v.style(ui.Style { clip_children: true })
         }, at, |mut v| {
-            let row_st = v.style(ui.Style { clip_children: true })
+            let row_st = v.style(ui.Style { bg: .Some(palette.row_bg), clip_children: true })
             let row_sel_st = v.style(ui.Style { bg: .Some(palette.row_selected_bg), clip_children: true })
             let cell_st = v.style(ui.Style {
                 hover_bg: .Some(palette.row_hover_bg),
@@ -241,7 +241,7 @@ priv fn draw_table<Msg: std.Clone>(
             })
             let gutter_st = v.style(ui.Style {
                 color: .Some(palette.text_subtle),
-                font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, ui.TextAlign.Right),
+                font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, ui.TextAlign.Right),
                 text_trim: .Cap,
                 pad: ui.Insets { left: 8.0, top: 0.0, right: 12.0, bottom: 0.0 }
             })
@@ -311,23 +311,23 @@ priv fn draw_header<Msg: std.Clone>(
     v.row("header", ui.Box {
         w: .Fill,
         h: .Fixed { pt: HEADER_HEIGHT_PT },
-        align: .Center
+        align: .Center,
+        style: v.style(ui.Style { bg: .Some(palette.header_bg) })
     }, |mut v| {
-        let name_base: ui.Style = label_style(palette.text_muted, 13.0, ui.FACE_MEDIUM)
+        let name_base: ui.Style = label_style(palette.text_muted, 12.5, ui.FACE_MEDIUM)
         let name_st = v.style(name_base)
         let name_right_st = v.style(ui.Style {
-            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, ui.TextAlign.Right),
+            font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, ui.TextAlign.Right),
             ..name_base
         })
-        let type_st = v.style(label_style(palette.text_subtle, 12.0, ui.FACE_REGULAR))
         let gutter_st = v.style(ui.Style {
             color: .Some(palette.text_subtle),
-            font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, ui.TextAlign.Right),
+            font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, ui.TextAlign.Right),
             text_trim: .Cap,
             pad: ui.Insets { left: 8.0, top: 0.0, right: 12.0, bottom: 0.0 }
         })
         let header_cell_st = v.style(ui.Style {
-            hover_bg: .Some(palette.row_hover_bg),
+            hover_bg: .Some(palette.border_strong),
             clip_children: true,
             pad: ui.Insets.xy(8.0, 0.0)
         })
@@ -344,12 +344,6 @@ priv fn draw_header<Msg: std.Clone>(
                 ""
             }
             let title: str = "${col_name}${arrow}"
-            let type_label: str = if col.data_type.len() == 0u64 {
-                "ANY"
-            } else {
-                std.text.upper(col.data_type)
-            }
-            if col.is_primary_key { type_label.push(" · PK") }
             let numeric: bool = is_numeric_col(result, c)
             let col_w: ui.Sizing = if numeric { .Fixed { pt: 112.0 } } else { .Fill }
             let col_min: f32 = if numeric { 0.0 } else { 140.0 }
@@ -359,12 +353,10 @@ priv fn draw_header<Msg: std.Clone>(
                 min_w: col_min,
                 h: .Fixed { pt: HEADER_HEIGHT_PT },
                 align: .Center,
-                gap: 6.0,
                 style: header_cell_st
             }, |mut v| {
                 v.on_click(map_event(GridEvent.SortColumn { col_name: col_name.clone() }))
                 v.text_box("col_name", title, .Fill, .Hug, name_style)
-                v.text_box("col_type", type_label, .Hug, .Hug, type_st)
             })
         }
     })
@@ -433,8 +425,8 @@ priv fn draw_inspector<Msg: std.Clone>(
     v.col("inspector", ui.Box {
         w: .Fixed { pt: INSPECTOR_WIDTH_PT },
         h: .Fill,
-        gap: 12.0,
-        pad: ui.Insets.all(16.0),
+        gap: 10.0,
+        pad: ui.Insets.all(14.0),
         style: v.style(ui.Style {
             bg: .Some(palette.inspector_bg),
             clip_children: true
@@ -443,31 +435,31 @@ priv fn draw_inspector<Msg: std.Clone>(
         v.row("inspector_header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
             v.col("inspector_title", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
                 v.text_box("inspector_col_name", col_name, .Fill, .Hug, v.style(label_style(palette.text, 13.0, ui.FACE_MEDIUM)))
-                v.text_box("inspector_col_meta", meta, .Fill, .Hug, v.style(label_style(palette.text_muted, 12.0, ui.FACE_REGULAR)))
+                v.text_box("inspector_col_meta", meta, .Fill, .Hug, v.style(label_style(palette.text_muted, 11.5, ui.FACE_REGULAR)))
             })
             let pill: TypePillColors = palette.cell_pill(cell)
             v.text_box("inspector_type_pill", type_tag, .Hug, .Fixed { pt: 20.0 }, v.style(ui.Style {
                 bg: .Some(pill.bg),
-                color: .Some(palette.text_muted),
+                color: .Some(pill.fg),
                 pad: ui.Insets.xy(6.0, 0.0),
                 radius: 4.0,
-                squircle: true,
-                font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+                corners: .Rounded,
+                font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
                 text_trim: .Cap
             }))
-            v.button_box("close_inspector", "Close", .Hug, .Fixed { pt: 24.0 }, v.style(palette.ghost_button()), map_event(GridEvent.CloseInspector))
+            v.button_box("close_inspector", "Close", .Hug, .Fixed { pt: 24.0 }, v.style(palette.ghost_button_layer()), map_event(GridEvent.CloseInspector))
         })
         v.scroll("detail", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
-            v.text_box("inspector_coords", coords, .Fill, .Hug, v.style(label_style(palette.text_muted, 12.0, ui.FACE_REGULAR)))
+            v.text_box("inspector_coords", coords, .Fill, .Hug, v.style(label_style(palette.text_muted, 11.5, ui.FACE_REGULAR)))
             v.text_box("inspector_len", len_text, .Fill, .Hug, v.style(ui.Style {
                 color: .Some(palette.text_subtle),
-                font: tabular_font(12.0),
+                font: tabular_font(11.5),
                 text_trim: .Cap
             }))
             v.rect("inspector_rule", ui.Box {
                 w: .Fill,
                 h: .Fixed { pt: 1.0 },
-                style: v.style(ui.Style { bg: .Some(palette.border) })
+                style: v.style(ui.Style { bg: .Some(palette.border_base) })
             })
             v.text_box("inspector_value", value_text, .Fill, .Hug, v.style(ui.Style {
                 color: .Some(palette.text),
@@ -502,29 +494,26 @@ priv fn draw_footer<Msg: std.Clone>(
     v.rect("footer_rule", ui.Box {
         w: .Fill,
         h: .Fixed { pt: 1.0 },
-        style: v.style(ui.Style { bg: .Some(palette.border) })
+        style: v.style(ui.Style { bg: .Some(palette.footer_rule) })
     })
     v.row("footer", ui.Box {
         w: .Fill,
-        h: .Fixed { pt: 40.0 },
+        h: .Fixed { pt: 34.0 },
         align: .Center,
-        gap: 8.0,
-        pad: ui.Insets.xy(16.0, 0.0)
+        gap: 8.0
     }, |mut v| {
         v.text_box("footer_status", range_text, .Fill, .Hug, v.style(ui.Style {
-            color: .Some(palette.text_muted),
+            color: .Some(palette.text_subtle),
             font: tabular_font(12.0),
             text_trim: .Cap
         }))
-        if result.elapsed_ms > 0u64 {
-            v.text_box("footer_elapsed", "${result.elapsed_ms} ms", .Hug, .Hug, v.style(ui.Style {
-                color: .Some(palette.text_subtle),
-                font: tabular_font(12.0),
-                text_trim: .Cap
-            }))
-        }
         if !no_rows {
-            let btn_st = v.style(palette.secondary_button())
+            let btn_base: ui.Style = palette.ghost_button()
+            let btn_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+                pad: ui.Insets.xy(8.0, 0.0),
+                ..btn_base
+            })
             v.button_box("prev_page", "Prev", .Hug, .Fixed { pt: 24.0 }, btn_st, map_event(GridEvent.PrevPage))
             v.button_box("next_page", "Next", .Hug, .Fixed { pt: 24.0 }, btn_st, map_event(GridEvent.NextPage))
         }

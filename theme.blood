@@ -33,21 +33,35 @@ pub struct TypePillColors {
     pub fg: ui.Color,
 }
 
+@derive(Copy, Eq)
+pub struct BadgeColors {
+    pub bg: ui.Color,
+    pub border: ui.Color,
+    pub fg: ui.Color,
+}
+
+/// Every color is an opaque sRGB value. Blood blends alpha in linear light, which lifts
+/// translucent white overlays far above their CSS appearance, so overlays are pre-composited
+/// here instead of painted as translucent white.
 pub struct Palette {
     pub mode: ThemeMode,
     pub bg: ui.Color,
     pub panel_bg: ui.Color,
-    pub panel_shadow: f32,
-    pub toolbar_bg: ui.Color,
     pub editor_bg: ui.Color,
     pub header_bg: ui.Color,
     pub row_bg: ui.Color,
-    pub row_alt_bg: ui.Color,
     pub row_hover_bg: ui.Color,
     pub row_selected_bg: ui.Color,
+    pub sidebar_hover_bg: ui.Color,
+    pub sidebar_selected_bg: ui.Color,
     pub inspector_bg: ui.Color,
     pub border: ui.Color,
+    pub border_base: ui.Color,
     pub border_strong: ui.Color,
+    pub header_rule: ui.Color,
+    pub footer_rule: ui.Color,
+    pub composer_border: ui.Color,
+    pub sidebar_field_border: ui.Color,
     pub text: ui.Color,
     pub text_muted: ui.Color,
     pub text_subtle: ui.Color,
@@ -60,16 +74,21 @@ pub struct Palette {
     pub primary_bg: ui.Color,
     pub primary_hover: ui.Color,
     pub primary_text: ui.Color,
-    pub primary_rim: ui.Color,
+    pub primary_from: ui.Color,
+    pub primary_to: ui.Color,
+    pub primary_rim_alpha: f32,
     pub control_fill: ui.Color,
     pub control_hover: ui.Color,
+    pub control_pressed: ui.Color,
+    pub control_from: ui.Color,
+    pub control_to: ui.Color,
     pub edge: ui.Color,
     pub control_shadow: f32,
 }
 
-pub const ROW_HEIGHT_PT: f32 = 36.0
-pub const HEADER_HEIGHT_PT: f32 = 36.0
-pub const SIDEBAR_WIDTH_PT: f32 = 264.0
+pub const ROW_HEIGHT_PT: f32 = 28.0
+pub const HEADER_HEIGHT_PT: f32 = 30.0
+pub const SIDEBAR_WIDTH_PT: f32 = 244.0
 pub const INSPECTOR_WIDTH_PT: f32 = 320.0
 
 pub fn Palette.for_mode(mode: ThemeMode) -> Palette {
@@ -82,35 +101,44 @@ pub fn Palette.for_mode(mode: ThemeMode) -> Palette {
 pub fn Palette.dark() -> Palette {
     Palette {
         mode: .Dark,
-        bg: ui.Color.from_rgb(0x161616u32, 1.0),
-        panel_bg: ui.Color.from_rgb(0x242424u32, 1.0),
-        panel_shadow: 0.30,
-        toolbar_bg: ui.Color.from_rgb(0x2e2e2eu32, 1.0),
-        inspector_bg: ui.Color.from_rgb(0x1b1b1du32, 1.0),
-        editor_bg: ui.Color.from_rgb(0x1b1b1du32, 1.0),
+        bg: ui.Color.from_rgb(0x080808u32, 1.0),
+        panel_bg: ui.Color.from_rgb(0x161616u32, 1.0),
+        editor_bg: ui.Color.from_rgb(0x242424u32, 1.0),
         header_bg: ui.Color.from_rgb(0x2e2e2eu32, 1.0),
-        row_bg: ui.Color.from_rgb(0x242424u32, 1.0),
-        row_alt_bg: ui.Color.from_rgb(0x242424u32, 1.0),
-        row_hover_bg: ui.Color.from_rgb(0xffffffu32, 0.06),
-        row_selected_bg: ui.Color.from_rgb(0xffffffu32, 0.10),
-        border: ui.Color.from_rgb(0xffffffu32, 0.08),
-        border_strong: ui.Color.from_rgb(0xffffffu32, 0.20),
-        text: ui.Color.from_rgb(0xf2f2f2u32, 1.0),
+        row_bg: ui.Color.from_rgb(0x161616u32, 1.0),
+        row_hover_bg: ui.Color.from_rgb(0x1e1e1eu32, 1.0),
+        row_selected_bg: ui.Color.from_rgb(0x242424u32, 1.0),
+        sidebar_hover_bg: ui.Color.from_rgb(0x181818u32, 1.0),
+        sidebar_selected_bg: ui.Color.from_rgb(0x242424u32, 1.0),
+        inspector_bg: ui.Color.from_rgb(0x242424u32, 1.0),
+        border: ui.Color.from_rgb(0x282828u32, 1.0),
+        border_base: ui.Color.from_rgb(0x2d2d2du32, 1.0),
+        border_strong: ui.Color.from_rgb(0x383838u32, 1.0),
+        header_rule: ui.Color.from_rgb(0x262626u32, 1.0),
+        footer_rule: ui.Color.from_rgb(0x242424u32, 1.0),
+        composer_border: ui.Color.from_rgb(0x333333u32, 1.0),
+        sidebar_field_border: ui.Color.from_rgb(0x2a2a2au32, 1.0),
+        text: ui.Color.from_rgb(0xfafafau32, 1.0),
         text_muted: ui.Color.from_rgb(0xaeaeaeu32, 1.0),
         text_subtle: ui.Color.from_rgb(0x808080u32, 1.0),
         accent: ui.Color.from_rgb(0xa2bcffu32, 1.0),
-        accent_soft: ui.Color.from_rgb(0xffffffu32, 0.10),
+        accent_soft: ui.Color.from_rgb(0x2e2e2eu32, 1.0),
         danger: ui.Color.from_rgb(0xf17471u32, 1.0),
         ok: ui.Color.from_rgb(0x6bd586u32, 1.0),
         warn: ui.Color.from_rgb(0xf2cf76u32, 1.0),
         accent_text: ui.Color.from_rgb(0xa2bcffu32, 1.0),
-        primary_bg: ui.Color.from_rgb(0x5c5c5cu32, 1.0),
-        primary_hover: ui.Color.from_rgb(0x464646u32, 1.0),
-        primary_text: ui.Color.from_rgb(0xfafafau32, 1.0),
-        primary_rim: ui.Color.from_rgb(0xffffffu32, 0.40),
-        control_fill: ui.Color.from_rgb(0xffffffu32, 0.06),
-        control_hover: ui.Color.from_rgb(0xffffffu32, 0.12),
-        edge: ui.Color.from_rgb(0xffffffu32, 0.11),
+        primary_bg: ui.Color.from_rgb(0xdbdbdbu32, 1.0),
+        primary_hover: ui.Color.from_rgb(0xc8c8c8u32, 1.0),
+        primary_text: ui.Color.from_rgb(0x161616u32, 1.0),
+        primary_from: ui.Color.from_rgb(0xeaeaeau32, 1.0),
+        primary_to: ui.Color.from_rgb(0xd0d0d0u32, 1.0),
+        primary_rim_alpha: 0.25,
+        control_fill: ui.Color.from_rgb(0x242424u32, 1.0),
+        control_hover: ui.Color.from_rgb(0x2e2e2eu32, 1.0),
+        control_pressed: ui.Color.from_rgb(0x363636u32, 1.0),
+        control_from: ui.Color.from_rgb(0x282828u32, 1.0),
+        control_to: ui.Color.from_rgb(0x222222u32, 1.0),
+        edge: ui.Color.from_rgb(0x282828u32, 1.0),
         control_shadow: 0.40,
     }
 }
@@ -120,22 +148,26 @@ pub fn Palette.light() -> Palette {
         mode: .Light,
         bg: ui.Color.from_rgb(0xfafafau32, 1.0),
         panel_bg: ui.Color.from_rgb(0xffffffu32, 1.0),
-        panel_shadow: 0.06,
-        toolbar_bg: ui.Color.from_rgb(0xfafafau32, 1.0),
-        inspector_bg: ui.Color.from_rgb(0xfafafau32, 1.0),
-        editor_bg: ui.Color.from_rgb(0xf2f2f2u32, 1.0),
+        editor_bg: ui.Color.from_rgb(0xfafafau32, 1.0),
         header_bg: ui.Color.from_rgb(0xeeeeeeu32, 1.0),
         row_bg: ui.Color.from_rgb(0xffffffu32, 1.0),
-        row_alt_bg: ui.Color.from_rgb(0xffffffu32, 1.0),
-        row_hover_bg: ui.Color.from_rgb(0x000000u32, 0.04),
-        row_selected_bg: ui.Color.from_rgb(0x000000u32, 0.08),
-        border: ui.Color.from_rgb(0x000000u32, 0.08),
-        border_strong: ui.Color.from_rgb(0x000000u32, 0.20),
+        row_hover_bg: ui.Color.from_rgb(0xf5f5f5u32, 1.0),
+        row_selected_bg: ui.Color.from_rgb(0xebebebu32, 1.0),
+        sidebar_hover_bg: ui.Color.from_rgb(0xf0f0f0u32, 1.0),
+        sidebar_selected_bg: ui.Color.from_rgb(0xe6e6e6u32, 1.0),
+        inspector_bg: ui.Color.from_rgb(0xfafafau32, 1.0),
+        border: ui.Color.from_rgb(0xebebebu32, 1.0),
+        border_base: ui.Color.from_rgb(0xe6e6e6u32, 1.0),
+        border_strong: ui.Color.from_rgb(0xd8d8d8u32, 1.0),
+        header_rule: ui.Color.from_rgb(0xebebebu32, 1.0),
+        footer_rule: ui.Color.from_rgb(0xebebebu32, 1.0),
+        composer_border: ui.Color.from_rgb(0xe6e6e6u32, 1.0),
+        sidebar_field_border: ui.Color.from_rgb(0xe0e0e0u32, 1.0),
         text: ui.Color.from_rgb(0x161616u32, 1.0),
         text_muted: ui.Color.from_rgb(0x5c5c5cu32, 1.0),
         text_subtle: ui.Color.from_rgb(0x808080u32, 1.0),
         accent: ui.Color.from_rgb(0x3b5cf6u32, 1.0),
-        accent_soft: ui.Color.from_rgb(0x000000u32, 0.08),
+        accent_soft: ui.Color.from_rgb(0xecf1feu32, 1.0),
         danger: ui.Color.from_rgb(0xb82d35u32, 1.0),
         ok: ui.Color.from_rgb(0x198b43u32, 1.0),
         warn: ui.Color.from_rgb(0xcb9f34u32, 1.0),
@@ -143,10 +175,15 @@ pub fn Palette.light() -> Palette {
         primary_bg: ui.Color.from_rgb(0x242424u32, 1.0),
         primary_hover: ui.Color.from_rgb(0x3e3e3eu32, 1.0),
         primary_text: ui.Color.from_rgb(0xffffffu32, 1.0),
-        primary_rim: ui.Color.from_rgb(0x3a3a3au32, 1.0),
+        primary_from: ui.Color.from_rgb(0x343434u32, 1.0),
+        primary_to: ui.Color.from_rgb(0x1e1e1eu32, 1.0),
+        primary_rim_alpha: 0.15,
         control_fill: ui.Color.from_rgb(0xffffffu32, 1.0),
         control_hover: ui.Color.from_rgb(0xf2f2f2u32, 1.0),
-        edge: ui.Color.from_rgb(0x000000u32, 0.10),
+        control_pressed: ui.Color.from_rgb(0xe8e8e8u32, 1.0),
+        control_from: ui.Color.from_rgb(0xffffffu32, 1.0),
+        control_to: ui.Color.from_rgb(0xf7f7f7u32, 1.0),
+        edge: ui.Color.from_rgb(0xe6e6e6u32, 1.0),
         control_shadow: 0.10,
     }
 }
@@ -158,6 +195,18 @@ pub fn Palette.cell_pill(p: Palette, cell: CellVal) -> TypePillColors {
         .Int(_) | .Float(_) | .Text(_) => p.text,
     }
     TypePillColors { bg: p.header_bg, fg }
+}
+
+/// Deterministic avatar tile colors from the OpenCode v2 palette, keyed by a label.
+pub fn badge_colors(name: str, mode: ThemeMode) -> BadgeColors {
+    let sum: u64 = 0u64
+    let bs: [u8] = name
+    let n: u64 = std.num.min<u64>(bs.len(), 32u64)
+    for i in 0..n {
+        sum = std.u64.saturating_add(sum, bs[i].to_u64())
+    }
+    let (bg, border) = badge_pair(sum % 9u64, mode)
+    BadgeColors { bg, border, fg: ui.Color.from_rgb(0xffffffu32, 1.0) }
 }
 
 pub fn Palette.syntax_color(p: Palette, tone: syntax.Tone) -> ui.Color {
@@ -202,15 +251,23 @@ pub fn label_style(color: ui.Color, size_pt: f32, face: u8) -> ui.Style {
     }
 }
 
+/// Neutral raised control: a top-lit gradient fill with a 0.5pt rim.
 pub fn Palette.secondary_button(p: Palette) -> ui.Style {
     ui.Style {
         bg: .Some(p.control_fill),
+        gradient: .Some(ui.Gradient {
+            from: p.control_from,
+            to: p.control_to,
+            vertical: true,
+            rim_alpha: 0.0,
+        }),
         hover_bg: .Some(p.control_hover),
+        pressed_bg: .Some(p.control_pressed),
         color: .Some(p.text),
         border_w: 0.5,
         border: .Some(p.border_strong),
         radius: 6.0,
-        squircle: true,
+        corners: .Rounded,
         pad: ui.Insets.xy(11.0, 0.0),
         shadow_blur: 2.0,
         shadow_dy: 1.0,
@@ -220,16 +277,42 @@ pub fn Palette.secondary_button(p: Palette) -> ui.Style {
     }
 }
 
+/// Hovered or pressed neutral raised control. Gradients ignore hover fills, so callers
+/// select this style when the control is hovered.
+pub fn Palette.secondary_button_active(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.control_hover),
+        pressed_bg: .Some(p.control_pressed),
+        color: .Some(p.text),
+        border_w: 0.5,
+        border: .Some(p.border_strong),
+        radius: 6.0,
+        corners: .Rounded,
+        pad: ui.Insets.xy(11.0, 0.0),
+        shadow_blur: 2.0,
+        shadow_dy: 1.0,
+        shadow_alpha: p.control_shadow,
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+        text_trim: .Cap,
+    }
+}
+
+/// OpenCode v2 submit button: a light gradient with a white rim in dark mode and a dark
+/// gradient with white text in light mode.
 pub fn Palette.primary_button(p: Palette) -> ui.Style {
     ui.Style {
         bg: .Some(p.primary_bg),
+        gradient: .Some(ui.Gradient {
+            from: p.primary_from,
+            to: p.primary_to,
+            vertical: true,
+            rim_alpha: p.primary_rim_alpha,
+        }),
         hover_bg: .Some(p.primary_hover),
         color: .Some(p.primary_text),
-        border_w: 0.5,
-        border: .Some(p.primary_rim),
         radius: 6.0,
-        squircle: true,
-        pad: ui.Insets.xy(11.0, 0.0),
+        corners: .Rounded,
+        pad: ui.Insets.xy(12.0, 0.0),
         shadow_blur: 2.0,
         shadow_dy: 1.0,
         shadow_alpha: p.control_shadow,
@@ -238,29 +321,94 @@ pub fn Palette.primary_button(p: Palette) -> ui.Style {
     }
 }
 
+/// Hovered submit button. Callers select this style when the control is hovered so the
+/// fill changes even though the idle style paints a gradient.
+pub fn Palette.primary_button_active(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.primary_hover),
+        color: .Some(p.primary_text),
+        radius: 6.0,
+        corners: .Rounded,
+        pad: ui.Insets.xy(12.0, 0.0),
+        shadow_blur: 2.0,
+        shadow_dy: 1.0,
+        shadow_alpha: p.control_shadow,
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+        text_trim: .Cap,
+    }
+}
+
+/// Quiet ghost control on the main sheet.
 pub fn Palette.ghost_button(p: Palette) -> ui.Style {
     ui.Style {
-        hover_bg: .Some(p.row_hover_bg),
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(p.control_fill),
         color: .Some(p.text_muted),
+        hover_color: .Some(p.text),
         radius: 6.0,
-        squircle: true,
+        corners: .Rounded,
         pad: ui.Insets.xy(8.0, 0.0),
         font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
         text_trim: .Cap,
     }
 }
 
+/// Quiet ghost control on a raised layer-01 card.
+pub fn Palette.ghost_button_layer(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(p.control_hover),
+        color: .Some(p.text_muted),
+        hover_color: .Some(p.text),
+        radius: 6.0,
+        corners: .Rounded,
+        pad: ui.Insets.xy(8.0, 0.0),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        text_trim: .Cap,
+    }
+}
+
+/// Quiet ghost control on the sidebar.
+pub fn Palette.ghost_button_sidebar(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(p.sidebar_hover_bg),
+        color: .Some(p.text_muted),
+        hover_color: .Some(p.text),
+        radius: 6.0,
+        corners: .Rounded,
+        pad: ui.Insets.xy(6.0, 0.0),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        text_trim: .Cap,
+    }
+}
+
+/// Quiet recessed input pill used in the sidebar and the composer bar.
 pub fn Palette.field_style(p: Palette, is_empty: bool) -> ui.Style {
     ui.Style {
-        bg: .Some(p.editor_bg),
+        bg: .Some(p.panel_bg),
         color: .Some(if is_empty { p.text_subtle } else { p.text }),
         caret_ink: .Some(p.accent_text),
         border_w: 0.5,
-        border: .Some(p.border),
+        border: .Some(p.sidebar_field_border),
         radius: 6.0,
-        squircle: true,
-        pad: ui.Insets.xy(10.0, 8.0),
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        corners: .Rounded,
+        pad: ui.Insets.xy(8.0, 0.0),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    }
+}
+
+priv fn badge_pair(ix: u64, mode: ThemeMode) -> (ui.Color, ui.Color) {
+    match ix {
+        0u64 => (mode_color(mode, 0x723d22u32, 0xee7330u32), mode_color(mode, 0xff8648u32, 0xd16427u32)),
+        1u64 => (mode_color(mode, 0x68552bu32, 0xe7af36u32), mode_color(mode, 0xe7af36u32, 0xcb9f34u32)),
+        2u64 => (mode_color(mode, 0x005a6eu32, 0x0096b8u32), mode_color(mode, 0x0096b8u32, 0x007d9bu32)),
+        3u64 => (mode_color(mode, 0x196130u32, 0x2eaf5au32), mode_color(mode, 0x49c970u32, 0x198b43u32)),
+        4u64 => (mode_color(mode, 0x7a1f23u32, 0xd92e3cu32), mode_color(mode, 0xd92e3cu32, 0xb82d35u32)),
+        5u64 => (mode_color(mode, 0x8c2d61u32, 0xe4429eu32), mode_color(mode, 0xe4429eu32, 0xc83d8bu32)),
+        6u64 => (mode_color(mode, 0x263fa9u32, 0x3250dfu32), mode_color(mode, 0x7698fdu32, 0x2c47c8u32)),
+        7u64 => (mode_color(mode, 0x361f83u32, 0x623be2u32), mode_color(mode, 0x7152f4u32, 0x5230c2u32)),
+        _ => (mode_color(mode, 0x5c5c5cu32, 0x5c5c5cu32), mode_color(mode, 0xaeaeaeu32, 0x3a3a3au32)),
     }
 }
 

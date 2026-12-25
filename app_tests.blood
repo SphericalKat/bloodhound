@@ -29,13 +29,17 @@ priv fn at_connected_app() -> AppState needs { std.sys.Fs, std.sys.Clock, std.sy
 
 priv fn at_root() -> ui.Id { ui.Id.root().child("app_root") }
 
-priv fn at_toolbar_btn(name: str) -> ui.Id { at_root().child("toolbar").child(name) }
+priv fn at_sheet() -> ui.Id { at_root().child("sheet_margin").child("main_content") }
 
-priv fn at_sidebar() -> ui.Id { at_root().child("main_row").child("sidebar") }
+priv fn at_sheet_btn(name: str) -> ui.Id { at_sheet().child("sheet_header").child(name) }
 
-priv fn at_table_row(i: u64) -> ui.Id { at_sidebar().child("tables_list").index(i) }
+priv fn at_sidebar() -> ui.Id { at_root().child("sidebar") }
 
-priv fn at_run_button() -> ui.Id { at_root().child("main_row").child("main_content").child("editor_pane").child("editor_header").child("run_query") }
+priv fn at_sidebar_toggle(name: str) -> ui.Id { at_sidebar().child("sidebar_footer").child(name) }
+
+priv fn at_table_row(i: u64) -> ui.Id { at_sidebar().child("sidebar_scroll").child("tables_list").index(i) }
+
+priv fn at_run_button() -> ui.Id { at_sheet().child("content_area").child("composer").child("composer_bar").child("run_query") }
 
 priv fn at_opt_is(o: Option<str>, want: str) -> bool {
     match o {
@@ -305,9 +309,9 @@ test "app renders pre-connected SQLite state through Scene and FakeShell" {
         let sh = ui.FakeShell {}
         let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
         assert sh.presented >= 1u64
-        assert w.control(at_toolbar_btn("toggle_theme")) is .Some(_)
-        assert w.control(at_toolbar_btn("export_csv")) is .Some(_)
-        assert w.control(at_toolbar_btn("export_json")) is .Some(_)
+        assert w.control(at_sidebar_toggle("toggle_theme")) is .Some(_)
+        assert w.control(at_sheet_btn("export_csv")) is .Some(_)
+        assert w.control(at_sheet_btn("export_json")) is .Some(_)
         assert w.control(at_table_row(0u64)) is .Some(_)
         assert w.control(at_run_button()) is .Some(_)
     }
@@ -350,9 +354,9 @@ test "activating toggle_theme switches from dark to light and renders a frame" {
         let sh = ui.FakeShell {}
         let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
         let before: u64 = sh.presented
-        assert w.control(at_toolbar_btn("toggle_theme")) is .Some(_)
+        assert w.control(at_sidebar_toggle("toggle_theme")) is .Some(_)
 
-        w.input_with(mut state, ui.Input.Activate { id: at_toolbar_btn("toggle_theme") }, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+        w.input_with(mut state, ui.Input.Activate { id: at_sidebar_toggle("toggle_theme") }, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
             app_on(mut s, move msg, move cmds)
         })
         let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
@@ -589,7 +593,7 @@ test "export_csv and export_json actions emit valid output for the active result
         let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
         assert state.result.rows.len() == 3u64
 
-        w.input_with(mut state, ui.Input.Activate { id: at_toolbar_btn("export_csv") }, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+        w.input_with(mut state, ui.Input.Activate { id: at_sheet_btn("export_csv") }, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
             app_on(mut s, move msg, move cmds)
         })
         let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
@@ -600,7 +604,7 @@ test "export_csv and export_json actions emit valid output for the active result
         assert state.status_msg.contains("bloodhound-export.csv")
         assert state.error_msg.is_none()
 
-        w.input_with(mut state, ui.Input.Activate { id: at_toolbar_btn("export_json") }, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
+        w.input_with(mut state, ui.Input.Activate { id: at_sheet_btn("export_json") }, app_draw, |mut s, move msg, move cmds| -> ui.Cmds<AppMsg> {
             app_on(mut s, move msg, move cmds)
         })
         let _ = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)

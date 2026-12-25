@@ -24,11 +24,43 @@ CENTER = SIZE / 2.0
 BODY_RADIUS = 412.0  # 824pt squircle centered on a 1024pt canvas
 SQUIRCLE_EXP = 5.0
 
-INK = (22, 22, 22)            # #161616 (grey-1100)
-INK_BOTTOM = (36, 36, 36)     # #242424 (grey-1000)
-BLUE_DARK = (50, 80, 223)     # #3250df (blue-800)
-BLUE_LIGHT = (59, 92, 246)    # #3b5cf6 (blue-600)
-WHITE = (242, 242, 242)       # #f2f2f2 (grey-200)
+# OpenCode Rune palette.
+BASE = (8, 8, 8)              # #080808 deep base
+CARD_TOP = (24, 24, 24)       # #181818 top of the raised card
+CARD_BOTTOM = (20, 20, 20)    # #141414 bottom; midpoint is #161616
+CARD_RIM = (45, 45, 45)       # #2d2d2d hairline rim
+ROW_LIGHT = (250, 250, 250)   # #fafafa
+ROW_MUTED = (219, 219, 219)   # #dbdbdb
+ACCENT = (59, 92, 246)        # #3b5cf6 OpenCode blue
+
+# Raised inner card.
+CARD_HALF = 328.0
+CARD_RADIUS = 146.0
+CARD_RIM_WIDTH = 3.0
+CARD_SHADOW_OFFSET_Y = 12.0
+CARD_SHADOW_ALPHA = 0.55
+CARD_SHADOW_SIGMA = 18.0
+
+# Stacked database/table rows.
+ROW_HALF_W = 232.0
+ROW_HALF_H = 42.0
+ROW_RADIUS = 28.0
+ROW_GAP = 38.0
+ROW_PITCH = ROW_HALF_H * 2.0 + ROW_GAP
+ROW_CENTERS = (CENTER - ROW_PITCH, CENTER, CENTER + ROW_PITCH)
+ROW_COLORS = (ROW_LIGHT, ROW_LIGHT, ROW_MUTED)
+
+# Subtle OpenCode blue indicator dot in the card header.
+DOT_RADIUS = 22.0
+DOT_CX = CENTER + ROW_HALF_W - DOT_RADIUS
+DOT_CY = CENTER - CARD_HALF + 84.0
+DOT_GLOW_ALPHA = 0.10
+DOT_GLOW_SIGMA = 30.0
+
+# Outer squircle rim: just enough lift to read on dark wallpapers.
+OUTER_RIM_WIDTH = 3.0
+OUTER_RIM_ALPHA_TOP = 0.085
+OUTER_RIM_ALPHA_BOTTOM = 0.025
 
 
 def clamp01(value):
@@ -86,60 +118,14 @@ def squircle_distance(px, py):
     return (1.0 - rho) / grad
 
 
-# Stacked database/table bars. Equal width, generous radius, leading row dot.
-BAR_HW = 222.0
-BAR_HH = 49.0
-BAR_RADIUS = 49.0
-BAR_GAP = 33.0
-BAR_DOT_RADIUS = 13.5
-BAR_DOT_OFFSET = 50.0
-
-BARS = [
-    {
-        "cy": CENTER - BAR_HH * 2.0 - BAR_GAP,
-        "top": WHITE,
-        "bottom": (219, 219, 219),
-        "dot": INK,
-        "dot_alpha": 1.0,
-    },
-    {
-        "cy": CENTER,
-        "top": BLUE_LIGHT,
-        "bottom": BLUE_DARK,
-        "dot": WHITE,
-        "dot_alpha": 1.0,
-    },
-    {
-        "cy": CENTER + BAR_HH * 2.0 + BAR_GAP,
-        "top": (58, 58, 58),
-        "bottom": (46, 46, 46),
-        "dot": WHITE,
-        "dot_alpha": 0.94,
-    },
-]
-
-SHADOW_OFFSET_Y = 12.0
-SHADOW_ALPHA = 0.42
-SHADOW_SIGMA = 17.0
-
-
 def render_master():
     """Render the 1024x1024 master as straight RGBA bytes."""
     pixels = bytearray(SIZE * SIZE * 4)
-    # Soft OpenCode blue glow behind the mark keeps the lower dark bar readable.
-    glow_cx = CENTER
-    glow_cy = 470.0
-    glow_radius = 430.0
+    glow_limit = DOT_GLOW_SIGMA * 3.0
 
     for y in range(SIZE):
         py = y + 0.5
         row_offset = y * SIZE * 4
-        bg_t = clamp01((py - 100.0) / 824.0)
-        # Ease the vertical gradient so the top stays deep and calm.
-        bg_t = bg_t * bg_t * (3.0 - 2.0 * bg_t)
-        base = mix(INK, INK_BOTTOM, bg_t)
-        topness = clamp01((CENTER - py) / BODY_RADIUS * 0.5 + 0.5)
-
         for x in range(SIZE):
             px = x + 0.5
             sd = squircle_distance(px, py)
@@ -149,64 +135,72 @@ def render_master():
             if coverage <= 0.0:
                 continue
 
-            # Background gradient plus a faint blue aura at the top center.
-            r, g, b = base
-            gd = math.hypot(px - glow_cx, py - glow_cy) / glow_radius
-            if gd < 1.0:
-                falloff = (1.0 - gd) ** 2
-                r += 6.0 * falloff
-                g += 12.0 * falloff
-                b += 38.0 * falloff
+            r, g, b = BASE
+            topness = clamp01((CENTER - py) / BODY_RADIUS * 0.5 + 0.5)
 
-            # Soft shadows under each bar.
-            for bar in BARS:
-                sdist = rrect_sdf(px, py - SHADOW_OFFSET_Y, CENTER, bar["cy"],
-                                  BAR_HW, BAR_HH, BAR_RADIUS)
-                if sdist <= 0.0:
-                    sa = SHADOW_ALPHA
-                else:
-                    q = sdist / SHADOW_SIGMA
-                    if q > 3.2:
-                        continue
-                    sa = SHADOW_ALPHA * math.exp(-q * q)
+            # Soft drop shadow lifts the inner card off the deep base.
+            sdist = rrect_sdf(px, py - CARD_SHADOW_OFFSET_Y, CENTER, CENTER,
+                              CARD_HALF, CARD_HALF, CARD_RADIUS)
+            if sdist <= 0.0:
+                sa = CARD_SHADOW_ALPHA
+            else:
+                q = sdist / CARD_SHADOW_SIGMA
+                sa = CARD_SHADOW_ALPHA * math.exp(-q * q) if q <= 3.0 else 0.0
+            if sa > 0.0:
                 keep = 1.0 - sa
                 r *= keep
                 g *= keep
                 b *= keep
 
-            # Bars, highlights, and row dots.
-            for bar in BARS:
-                cy = bar["cy"]
-                bdist = rrect_sdf(px, py, CENTER, cy, BAR_HW, BAR_HH, BAR_RADIUS)
-                if bdist < 1.5:
-                    cov = clamp01(0.5 - bdist)
-                    if cov > 0.0:
-                        local = clamp01((py - (cy - BAR_HH)) / (2.0 * BAR_HH))
-                        col = mix(bar["top"], bar["bottom"], local)
-                        # Thin inner highlight along the top edge.
-                        depth = -bdist
-                        if depth < 4.0:
-                            sheen = (1.0 - depth / 4.0) ** 2
-                            col = mix(col, (255, 255, 255), 0.16 * sheen)
-                        r += (col[0] - r) * cov
-                        g += (col[1] - g) * cov
-                        b += (col[2] - b) * cov
+            # Raised inner card with a hairline rim along its edge.
+            bdist = rrect_sdf(px, py, CENTER, CENTER,
+                              CARD_HALF, CARD_HALF, CARD_RADIUS)
+            if bdist < 0.75:
+                cov = clamp01(0.5 - bdist)
+                local = clamp01((py - (CENTER - CARD_HALF)) / (2.0 * CARD_HALF))
+                col = mix(CARD_TOP, CARD_BOTTOM, local)
+                r += (col[0] - r) * cov
+                g += (col[1] - g) * cov
+                b += (col[2] - b) * cov
 
-                # Leading dot, like a row marker in a table.
-                dot_x = CENTER - BAR_HW + BAR_DOT_OFFSET
-                ddist = circle_sdf(px, py, dot_x, cy, BAR_DOT_RADIUS)
-                if ddist < 1.5:
-                    dcov = clamp01(0.5 - ddist) * bar["dot_alpha"]
-                    if dcov > 0.0:
-                        dc = bar["dot"]
-                        r += (dc[0] - r) * dcov
-                        g += (dc[1] - g) * dcov
-                        b += (dc[2] - b) * dcov
+                rim_sd = abs(bdist + CARD_RIM_WIDTH * 0.5) - CARD_RIM_WIDTH * 0.5
+                rim_cov = clamp01(0.5 - rim_sd) * cov
+                if rim_cov > 0.0:
+                    r += (CARD_RIM[0] - r) * rim_cov
+                    g += (CARD_RIM[1] - g) * rim_cov
+                    b += (CARD_RIM[2] - b) * rim_cov
 
-            # Subtle glass rim: brighter along the top edge, fading at the bottom.
-            if sd >= 0.0 and sd < 2.6:
-                rim = (1.0 - sd / 2.6) ** 2
-                rim_alpha = rim * (0.05 + 0.17 * topness)
+            # Crisp stacked database/table rows.
+            for cy, col in zip(ROW_CENTERS, ROW_COLORS):
+                rdist = rrect_sdf(px, py, CENTER, cy,
+                                  ROW_HALF_W, ROW_HALF_H, ROW_RADIUS)
+                if rdist < 0.75:
+                    rcov = clamp01(0.5 - rdist)
+                    if rcov > 0.0:
+                        r += (col[0] - r) * rcov
+                        g += (col[1] - g) * rcov
+                        b += (col[2] - b) * rcov
+
+            # Subtle OpenCode blue indicator dot with a faint halo.
+            ddist = circle_sdf(px, py, DOT_CX, DOT_CY, DOT_RADIUS)
+            if ddist < glow_limit:
+                q = (ddist if ddist > 0.0 else 0.0) / DOT_GLOW_SIGMA
+                ga = DOT_GLOW_ALPHA * math.exp(-q * q)
+                r += (ACCENT[0] - r) * ga
+                g += (ACCENT[1] - g) * ga
+                b += (ACCENT[2] - b) * ga
+            if ddist < 0.75:
+                dcov = clamp01(0.5 - ddist)
+                if dcov > 0.0:
+                    r += (ACCENT[0] - r) * dcov
+                    g += (ACCENT[1] - g) * dcov
+                    b += (ACCENT[2] - b) * dcov
+
+            # Outer squircle rim: brighter at the top, fading at the bottom.
+            if 0.0 <= sd < OUTER_RIM_WIDTH:
+                rim = (1.0 - sd / OUTER_RIM_WIDTH) ** 2
+                rim_alpha = rim * (OUTER_RIM_ALPHA_BOTTOM +
+                                   (OUTER_RIM_ALPHA_TOP - OUTER_RIM_ALPHA_BOTTOM) * topness)
                 r += (255.0 - r) * rim_alpha
                 g += (255.0 - g) * rim_alpha
                 b += (255.0 - b) * rim_alpha

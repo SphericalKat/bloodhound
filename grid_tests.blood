@@ -140,16 +140,21 @@ test "theme palettes expose distinct dark and light tokens with full pill and sy
     assert dark.mode is .Dark && light.mode is .Light
     assert dark.bg != light.bg
     assert dark.panel_bg != light.panel_bg
-    assert dark.toolbar_bg != light.toolbar_bg
     assert dark.editor_bg != light.editor_bg
     assert dark.header_bg != light.header_bg
     assert dark.row_bg != light.row_bg
-    assert dark.row_alt_bg != light.row_alt_bg
     assert dark.row_hover_bg != light.row_hover_bg
     assert dark.row_selected_bg != light.row_selected_bg
+    assert dark.sidebar_hover_bg != light.sidebar_hover_bg
+    assert dark.sidebar_selected_bg != light.sidebar_selected_bg
     assert dark.inspector_bg != light.inspector_bg
     assert dark.border != light.border
+    assert dark.border_base != light.border_base
     assert dark.border_strong != light.border_strong
+    assert dark.header_rule != light.header_rule
+    assert dark.footer_rule != light.footer_rule
+    assert dark.composer_border != light.composer_border
+    assert dark.sidebar_field_border != light.sidebar_field_border
     assert dark.text != light.text
     assert dark.text_muted != light.text_muted
     // OpenCode grey-600 is the same faint text colour in both modes.
@@ -159,6 +164,21 @@ test "theme palettes expose distinct dark and light tokens with full pill and sy
     assert dark.danger != light.danger
     assert dark.ok != light.ok
     assert dark.warn != light.warn
+    assert dark.primary_bg != light.primary_bg
+    assert dark.primary_hover != light.primary_hover
+    assert dark.primary_text != light.primary_text
+    assert dark.primary_from != light.primary_from
+    assert dark.primary_to != light.primary_to
+    assert dark.primary_rim_alpha != light.primary_rim_alpha
+    assert dark.control_fill != light.control_fill
+    assert dark.control_hover != light.control_hover
+    assert dark.control_pressed != light.control_pressed
+    assert dark.control_from != light.control_from
+    assert dark.control_to != light.control_to
+    assert dark.edge != light.edge
+    assert ROW_HEIGHT_PT == 28.0
+    assert HEADER_HEIGHT_PT == 30.0
+    assert SIDEBAR_WIDTH_PT == 244.0
 
     let d2 = Palette.for_mode(.Dark)
     let l2 = Palette.for_mode(.Light)
