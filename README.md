@@ -4,6 +4,8 @@ Bloodhound is a free desktop app for browsing SQL databases and data files on ma
 
 You can open SQLite databases, PostgreSQL databases, Parquet files, and CSV or TSV files in one window. Bloodhound also works from the terminal for quick lookups and exports.
 
+![Bloodhound browsing a SQLite database](docs/screenshot.png)
+
 ## Download and install
 
 1. Download the latest `Bloodhound-<version>-macos-arm64.dmg` from [Releases](https://github.com/SphericalKat/bloodhound/releases).
